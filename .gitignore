@@ -1,0 +1,26 @@
+# Python environments and local configuration
+.venv/
+venv/
+.env
+.env.*
+
+# Build outputs
+build/
+dist/
+*.egg-info/
+
+# Python caches and checks
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Editor and operating system files
+*.swp
+*~
+.DS_Store
+Thumbs.db
