@@ -21,7 +21,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["build", "check-wheel-contents", "pre-commit", "ruff", "twine"]
+dev = ["build", "check-wheel-contents", "pre-commit", "pytest", "ruff", "twine"]
 
 [tool.setuptools]
 package-dir = { "" = "src" }
@@ -31,6 +31,9 @@ where = ["src"]
 
 [tool.setuptools_scm]
 fallback_version = "0.0.0.dev0"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 88

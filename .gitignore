@@ -9,6 +9,9 @@ build/
 dist/
 *.egg-info/
 
+# Local dependency lock file, not committed for now
+uv.lock
+
 # Python caches and checks
 __pycache__/
 *.py[cod]
