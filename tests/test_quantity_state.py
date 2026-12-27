@@ -160,3 +160,23 @@ def test_failed_batch_does_not_reserve_sources():
     assert conflict.restore(registry).uncertainty.missing == ("renamed",)
     with pytest.raises(ValueError, match="Conflicting"):
         state.restore(registry)
+
+
+@pytest.mark.parametrize("unit, target", [(u.mmHg, u.Pa), (u.uGal / u.m, u.E)])
+def test_original_response_basis_survives_independent_saves(unit, target):
+    x = Quantity([1, 2] * unit, name="unresolved")
+    first = QuantityState.capture(x)
+    second = QuantityState.capture(x.to(target))
+
+    restored = second.restore()
+    assert not (first.restore() - restored.to(unit)).uncertainty.missing
+    assert not (restored[0] - x[0]).uncertainty.missing
+
+    with pytest.raises(ValueError, match="origin"):
+        replace(second, origin=second).restore()
+    with pytest.raises(ValueError, match="origin"):
+        replace(second, nominal=second.nominal * 2).restore()
+    second.origin.effects[0].data[0] = 0
+    with pytest.raises(ValueError, match="origin"):
+        second.restore()
+    assert not (restored.to(unit) - x).uncertainty.missing

@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "Ilya Oshchepkov" }]
 keywords = ["geodesy", "geophysics", "scientific-computing"]
 classifiers = [
-  "Development Status :: 1 - Planning",
+  "Development Status :: 3 - Alpha",
   "Intended Audience :: Science/Research",
   "Programming Language :: Python :: 3 :: Only",
   "Topic :: Scientific/Engineering",
@@ -22,7 +22,11 @@ dependencies = ["numpy", "pint>=0.26.2", "scipy"]
 
 [project.optional-dependencies]
 tables = ["pandas"]
-dev = ["build", "check-wheel-contents", "pandas", "pre-commit", "pytest", "ruff", "twine"]
+dev = ["GTC==1.5.2", "build", "check-wheel-contents", "pandas", "pre-commit", "pytest", "ruff", "twine"]
+
+[project.urls]
+Homepage = "https://github.com/thegeodesy/thegeodesy"
+Issues = "https://github.com/thegeodesy/thegeodesy/issues"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

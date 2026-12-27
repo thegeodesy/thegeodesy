@@ -282,3 +282,12 @@ def test_optional_table_is_detached():
     assert report.source.tolist() == ["scale"]
     report.loc[0, "signed"] = -2
     assert reading.uncertainty.contributions()[0]["signed"] == 1
+
+
+def test_standard_uncertainty_is_an_increment():
+    with pytest.raises(ValueError, match="difference"):
+        Quantity(300 * u.K, uncertainty=u.Quantity(0.5, u.degC))
+    with pytest.raises(ValueError, match="angle"):
+        Quantity(1.0, uncertainty=0.5 * u.deg)
+    reading = Quantity(300 * u.K, uncertainty=0.5 * u.delta_degC)
+    assert reading.uncertainty.std == 0.5 * u.K

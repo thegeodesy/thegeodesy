@@ -7,6 +7,14 @@ on:
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ""
+      release-tag:
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -21,14 +29,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: "3.15"
           activate-environment: true
-      - run: uv pip install --upgrade ruff
+      - run: uv pip install --upgrade ruff packaging
       - run: ruff check .
       - run: ruff format --check .
+      - run: python -m unittest discover -s .github/scripts/tests -v
 
   test:
     runs-on: ubuntu-latest
@@ -39,14 +49,45 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --extra dev
-      - run: uv run pytest
+      - run: uv run pytest --doctest-modules src tests
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.14"
+          activate-environment: true
+      - run: uv pip install --upgrade build twine check-wheel-contents packaging
+      - name: Verify release commit belongs to main
+        if: inputs.release-tag != ''
+        run: git merge-base --is-ancestor HEAD origin/main
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - run: check-wheel-contents dist/*.whl
+      - name: Validate distribution names and versions
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+        run: python .github/scripts/validate_release.py thegeodesy
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: dist/*
+          if-no-files-found: error
 
   package:
+    needs: build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -55,18 +96,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           python-version: ${{ matrix.python-version }}
           activate-environment: true
-      - run: uv pip install --upgrade build twine check-wheel-contents
-      - run: python -m build
-      - run: twine check --strict dist/*
-      - run: check-wheel-contents dist/*.whl
-      - run: uv pip install pytest dist/*.whl
-      - name: Import the installed wheel outside the source path
-        run: python -I -c "import thegeodesy; print(thegeodesy.__version__)"
-      - name: Test the installed wheel
-        run: python -m pytest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist
+      - name: Test the wheel and source distribution in separate base environments
+        run: |
+          for artifact in dist/*.whl dist/*.tar.gz; do
+            environment="$RUNNER_TEMP/$(basename "$artifact")-venv"
+            uv venv --python "$(command -v python)" "$environment"
+            interpreter="$environment/bin/python"
+            uv pip install --python "$interpreter" pytest "$artifact"
+            uv pip check --python "$interpreter"
+            "$interpreter" -I .github/scripts/check_install.py
+            "$interpreter" -I -m pytest tests
+          done

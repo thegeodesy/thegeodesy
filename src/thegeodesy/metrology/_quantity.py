@@ -249,6 +249,10 @@ class Quantity:
                 raise ValueError("Expected one covariance row and column per element")
             matrix = covariance_factor(cov)
         else:
+            if isinstance(uncertainty, u.Quantity):
+                if _increment(uncertainty.units) != uncertainty.units:
+                    raise ValueError("Use a temperature difference for uncertainty")
+                _slope(uncertainty.units, _increment(unit))
             std = _values(uncertainty if known else 1.0, _increment(unit))
             if np.any(std < 0):
                 raise ValueError("Standard uncertainties must be nonnegative")
