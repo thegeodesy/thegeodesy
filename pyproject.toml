@@ -18,7 +18,7 @@ classifiers = [
   "Programming Language :: Python :: 3 :: Only",
   "Topic :: Scientific/Engineering",
 ]
-dependencies = ["numpy", "pint>=0.26.2"]
+dependencies = ["numpy", "pint>=0.26.2", "scipy"]
 
 [project.optional-dependencies]
 dev = ["build", "check-wheel-contents", "pre-commit", "pytest", "ruff", "twine"]
