@@ -140,6 +140,10 @@ class QuantityState:
     effects : tuple of SourceEffect
         One sparse response per source in budget order. An exact value
         has no effects. An unknown contribution can cancel in a difference.
+    origin : QuantityState, optional
+        The unconverted record when the most recent operation was a unit
+        change. Retaining it avoids rounding an inverse scale product into
+        a spurious unresolved contribution. Nested origins are invalid.
 
     Examples
     --------
@@ -162,6 +166,7 @@ class QuantityState:
 
     nominal: u.Quantity
     effects: tuple[SourceEffect, ...]
+    origin: "QuantityState | None" = None
 
     @classmethod
     def capture(cls, quantity: Quantity) -> "QuantityState":
@@ -188,6 +193,7 @@ class QuantityState:
         return cls(
             quantity.nominal,
             tuple(SourceEffect._capture(s, a) for s, a in quantity._effects.items()),
+            None if quantity._origin is None else cls.capture(quantity._origin),
         )
 
     def restore(self, sources: SourceRegistry | None = None) -> Quantity:
@@ -238,4 +244,23 @@ class QuantityState:
                 keys.add(effect.key)
                 staged._register(effect)
                 responses[source] = matrix
-            return Quantity.from_responses(value, responses)
+            current = Quantity.from_responses(value, responses)
+            if self.origin is None:
+                return current
+            if (
+                not isinstance(self.origin, QuantityState)
+                or self.origin.origin is not None
+            ):
+                raise ValueError("Invalid conversion origin")
+            original = self.origin.restore(staged)
+            converted = original.to(value.units)
+            if (
+                not np.array_equal(converted.nominal.magnitude, value.magnitude)
+                or tuple(converted._effects) != tuple(responses)
+                or any(
+                    (converted._effects[key] != matrix).nnz
+                    for key, matrix in responses.items()
+                )
+            ):
+                raise ValueError("Inconsistent conversion origin")
+            return converted
