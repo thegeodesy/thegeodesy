@@ -264,6 +264,14 @@ class Epoch:
         if self.scale == scale:
             return self
         first, second, step = _convert(self.scale, scale, self.jd1, self.jd2)
+        if scale == "utc":
+            # Iteration through TAI can put an exact midnight a few ulps
+            # on the wrong side of an IERS boundary. Four float64 epsilons
+            # of a day are below 0.08 ns, well inside one clock tick.
+            first, second = _split(first, second)
+            midnight = (0.5 - np.abs(second)) <= 4 * np.finfo(float).eps
+            first = first + (midnight & (second > 0))
+            second = np.where(midnight, -0.5, second)
         return Epoch(
             first,
             second,
