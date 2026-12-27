@@ -21,7 +21,8 @@ classifiers = [
 dependencies = ["numpy", "pint>=0.26.2", "scipy"]
 
 [project.optional-dependencies]
-dev = ["build", "check-wheel-contents", "pre-commit", "pytest", "ruff", "twine"]
+tables = ["pandas"]
+dev = ["build", "check-wheel-contents", "pandas", "pre-commit", "pytest", "ruff", "twine"]
 
 [tool.setuptools]
 package-dir = { "" = "src" }
