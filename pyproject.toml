@@ -18,7 +18,7 @@ classifiers = [
   "Programming Language :: Python :: 3 :: Only",
   "Topic :: Scientific/Engineering",
 ]
-dependencies = ["numpy", "pint>=0.26.2", "scipy"]
+dependencies = ["numpy", "pint>=0.26.2", "pyerfa>=2", "scipy"]
 
 [project.optional-dependencies]
 tables = ["pandas"]
