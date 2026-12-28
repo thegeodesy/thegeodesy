@@ -7,7 +7,9 @@ import pytest
 from numpy.testing import assert_allclose
 
 from thegeodesy import u
-from thegeodesy.geometry import Ellipsoid, LocalFrame, Position
+from thegeodesy.data import ObservationVector
+from thegeodesy.fields import FieldSites, TensorSamples, VectorSamples, local_components
+from thegeodesy.geometry import Ellipsoid, LocalFrame, Position, Site
 from thegeodesy.metrology import Quantity
 from thegeodesy.referencing import Epoch, Interval
 
@@ -102,3 +104,111 @@ def test_cardinal_polar_azimuth_does_not_spread_unknown_errors(meridian):
     assert_allclose(frame.matrix[0], [-1, 0, 0], atol=0, rtol=0)
     half = LocalFrame(pole, pole_longitude=-2 * meridian)
     assert_allclose(half.matrix[0], [0, -1, 0], atol=0, rtol=0)
+
+
+def test_earth_fixed_translation_cancels_but_axes_turn():
+    a = 6378137
+    xyz = Quantity([a, 0, 0] * u.m, uncertainty=[0, 1, 0])
+    origin = replace(ORIGIN, xyz=xyz)
+    target = replace(origin, xyz=xyz + Quantity.exact([1000, 0, 0] * u.m))
+    local = LocalFrame(origin)
+    offset = local.offset(target)
+    assert_allclose(
+        offset.covariance(xyz[1]).m_as(u.m**2).ravel(), [-1000 / a, 0, 0], rtol=2e-15
+    )
+    point = local.position([0, 0, 1000] * u.m)
+    assert_allclose(
+        point.xyz[1].covariance(xyz[1]).m_as(u.m**2), 1 + 1000 / a, rtol=2e-15
+    )
+    pole = replace(origin, xyz=Quantity([0, 0, a] * u.m, uncertainty=[0, 1, 0]))
+    with pytest.raises(ValueError, match="singular"):
+        LocalFrame(pole, pole_longitude=0 * u.deg)
+
+
+@pytest.mark.parametrize("kind", [VectorSamples, TensorSamples])
+@pytest.mark.parametrize("axes", ["ENU", "NED"])
+def test_angular_responses_against_displaced_site(kind, axes):
+    p = Position.from_geodetic(
+        32 * u.deg, -67 * u.deg, 42 * u.m, ellipsoid=ELL, frame="F", epoch=T
+    )
+    xyz = Quantity(p.xyz.nominal, uncertainty=[1, 1, 1])
+    sites = FieldSites({"b": Site("B", replace(p, xyz=xyz)), "a": Site("A", ORIGIN)})
+    data = np.array(
+        [2.0, -7, 3] if kind is VectorSamples else [2.0, -7, 3, 4, 8, 2, -4, 0, 5]
+    )
+    samples = kind(
+        sites,
+        tuple(
+            ObservationVector(
+                sites.ids, Quantity.exact([x, x] * u.m), mask=(False, True)
+            )
+            for x in data
+        ),
+        "F",
+    )
+    rows = local_components(samples, axes=axes)
+    assert all(r.ids == sites.ids and r.mask == (False, True) for r in rows)
+
+    def projected(dx):
+        matrix = LocalFrame(replace(p, xyz=p.xyz.nominal + dx * u.m), axes).matrix
+        if kind is VectorSamples:
+            return matrix @ data
+        return (matrix @ data.reshape(3, 3) @ matrix.T).ravel()
+
+    # A 10 m step makes central truncation O(3e-12) relative. Allow
+    # a few ulps on the components before differencing and division.
+    for i, shift in enumerate(10 * np.eye(3)):
+        expected = (projected(shift) - projected(-shift)) / 20
+        actual = [
+            float(r.values[0].covariance(xyz[i]).m_as(u.m**2).item()) for r in rows
+        ]
+        assert_allclose(actual, expected, atol=1e-15, rtol=0)
+    with pytest.raises(ValueError, match="body-fixed"):
+        local_components(replace(samples, frame="other"))
+
+
+def test_shared_orientation_path_and_isotropic_invariance():
+    a = 6378137
+    y = Quantity(0 * u.m, uncertainty=1)
+    xyz = Quantity.stack([Quantity.exact(a * u.m), y, Quantity.exact(0 * u.m)])
+    sites = FieldSites({"a": Site("A", replace(ORIGIN, xyz=xyz))})
+    rows = tuple(ObservationVector(sites.ids, xyz[j : j + 1]) for j in range(3))
+    east = local_components(VectorSamples(sites, rows, "F"))[0].values
+    assert_allclose(east.uncertainty.std.magnitude, 0, atol=2e-16)
+
+    p = replace(ORIGIN, xyz=Quantity([a, 2000, 3000] * u.m))
+    sites = FieldSites({"a": Site("A", p)})
+    tensor = TensorSamples(
+        sites,
+        tuple(
+            ObservationVector(sites.ids, Quantity.exact([x] * u.m))
+            for x in np.eye(3).ravel()
+        ),
+        "F",
+    )
+    assert all(not r.values.uncertainty.missing for r in local_components(tensor))
+    with pytest.raises(ValueError, match="meridian"):
+        local_components(tensor, pole_longitudes={"wrong": 3 * u.rad})
+
+
+def test_radial_uncertainty_at_quarter_turn_does_not_rotate_axes():
+    zero = Quantity.exact(0 * u.m)
+    xyz = Quantity.stack([zero, Quantity(6378137 * u.m), zero])
+    local = LocalFrame(replace(ORIGIN, xyz=xyz))
+    assert not local.rotate([0, 1, 2] * u.m).uncertainty.missing
+
+
+def test_small_tensor_anisotropy_survives_large_transverse_component():
+    sphere = Ellipsoid("unit", "test", 1 * u.m, 0)
+    xyz = Quantity([0, 1, 0] * u.m, uncertainty=[0, 0, 1])
+    p = replace(ORIGIN, xyz=xyz, ellipsoid=sphere)
+    sites = FieldSites({"s": Site("S", p)})
+    data = np.diag([1e17, 1, 2]).ravel()
+    tensor = TensorSamples(
+        sites,
+        tuple(ObservationVector(sites.ids, Quantity.exact([x] * u.m)) for x in data),
+        "F",
+    )
+    # At the equator dT_nu/dz = (T_zz - T_yy)/radius.
+    nu = local_components(tensor)[5].values[0]
+    assert_allclose(nu.covariance(xyz[2]).m_as(u.m**2), 1, atol=0, rtol=0)

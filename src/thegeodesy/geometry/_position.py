@@ -221,10 +221,22 @@ class Spherical(NamedTuple):
     radius: Quantity
 
 
+def _sincos(angle):
+    # Keep the exact zeros of cardinal directions. An arbitrarily small
+    # non-zero term can otherwise carry an unknown uncertainty.
+    if angle == 0:
+        return 0.0, 1.0
+    if abs(angle) == np.pi:
+        return 0.0, -1.0
+    if abs(angle) == np.pi / 2:
+        return np.sign(angle), 0.0
+    return np.sin(angle), np.cos(angle)
+
+
 def _basis(phi, lam):
     """Columns are north, east and up, with exact zeros at the poles."""
-    s, c = np.sin(phi), np.cos(phi) if abs(phi) != np.pi / 2 else 0.0
-    x, y = np.cos(lam), np.sin(lam)
+    s, c = _sincos(phi)
+    y, x = _sincos(lam)
     return np.array([[-s * x, -y, c * x], [-s * y, x, c * y], [c, 0, s]])
 
 

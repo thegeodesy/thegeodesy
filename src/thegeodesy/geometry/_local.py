@@ -6,19 +6,7 @@ import numpy as np
 
 from thegeodesy.metrology import Quantity, propagate, u
 
-from ._position import Position, _exact, _measurement
-
-
-def _sincos(angle):
-    # Keep the exact zeros of cardinal directions. An arbitrarily small
-    # non-zero term can otherwise carry an unknown uncertainty.
-    if angle == 0:
-        return 0.0, 1.0
-    if abs(angle) == np.pi:
-        return 0.0, -1.0
-    if abs(angle) == np.pi / 2:
-        return np.sign(angle), 0.0
-    return np.sin(angle), np.cos(angle)
+from ._position import Position, _exact, _measurement, _sincos
 
 
 def _vector(value):
@@ -39,7 +27,9 @@ class LocalFrame:
     Parameters
     ----------
     origin : Position
-        Exact Cartesian origin with a specified surface, frame and epoch.
+        Dated Cartesian origin. Its coordinate responses affect the
+        translation and the orientation of the axes. At a pole only
+        axial uncertainty is supported.
     axes : {'ENU', 'NED'}, optional
         East, north, up (default) or north, east, down. Both orders are
         right-handed. Up follows the outward ellipsoid normal.
@@ -77,8 +67,6 @@ class LocalFrame:
     def __post_init__(self):
         if not isinstance(self.origin, Position):
             raise TypeError("Supply a dated Position")
-        if self.origin.xyz.responses:
-            raise ValueError("Supply an exact local origin")
         if not isinstance(self.axes, str) or self.axes not in ("ENU", "NED"):
             raise ValueError("Choose ENU or NED axes")
         pole = not self.origin.xyz.nominal.magnitude[:2].any()
@@ -98,7 +86,19 @@ class LocalFrame:
 
     @property
     def matrix(self):
-        """Return the 3 by 3 Cartesian-to-local rotation with axes as rows."""
+        """Return the nominal 3 by 3 Cartesian-to-local rotation, axes as rows."""
+        return self._basis()[0]
+
+    @property
+    def matrix_derivatives(self):
+        """Return two 3 by 3 derivatives per radian, latitude then longitude.
+
+        At a pole these are the limits along the prescribed meridian.
+        The meridian itself is fixed.
+        """
+        return self._basis()[1:]
+
+    def _basis(self):
         phi, lam, _ = self.origin.geodetic
         s, c = _sincos(float(phi.nominal.magnitude))
         lon = lam.nominal if self.pole_longitude is None else self.pole_longitude
@@ -106,9 +106,15 @@ class LocalFrame:
         east = np.array([-y, x, 0])
         up = np.array([c * x, c * y, s])
         north = np.cross(up, east)
-        if self.axes == "ENU":
-            return np.array([east, north, up])
-        return np.array([north, east, -up])
+
+        def rows(e, n, u):
+            return np.array([e, n, u] if self.axes == "ENU" else [n, e, -u])
+
+        return (
+            rows(east, north, up),
+            rows(np.zeros(3), -up, north),
+            rows([-x, -y, 0], -s * east, c * east),
+        )
 
     def rotate(self, vector, *, inverse=False):
         """Rotate a free vector without translating it.
@@ -123,15 +129,23 @@ class LocalFrame:
         Returns
         -------
         Quantity
-            Three components in the original units. Rotate signed responses
-            by the same matrix as the nominal components.
+            Three components in the original units. Propagate both terms
+            of d(R v) = R dv + dR v, including shared sources.
         """
         if not isinstance(inverse, bool):
             raise TypeError("Specify a Boolean direction")
         q = _vector(vector)
-        rotation = self.matrix.T if inverse else self.matrix
-        nominal = rotation @ q.nominal.magnitude
-        return propagate(nominal * q.nominal.units, (q, rotation))
+        rotation, dphi, dlam = self._basis()
+        if inverse:
+            rotation, dphi, dlam = rotation.T, dphi.T, dlam.T
+        x = q.nominal.magnitude
+        phi, lam, _ = self.origin.geodetic
+        return propagate(
+            (rotation @ x) * q.nominal.units,
+            (q, rotation),
+            (phi, dphi @ x[:, None]),
+            (lam, dlam @ x[:, None]),
+        )
 
     def offset(self, target):
         """Return the target minus origin in local axes, in metres.
