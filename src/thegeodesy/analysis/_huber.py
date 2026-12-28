@@ -48,7 +48,7 @@ def _settings(max_iterations, rtol):
         raise ValueError("Expected 0 < rtol < 1")
 
 
-def _noise(c, shared, index):
+def _noise(c, shared, index, *, allow_singular=False):
     n = len(index)
     if shared is None:
         effects = np.empty((n, 0))
@@ -59,16 +59,28 @@ def _noise(c, shared, index):
             raise ValueError("Expected one shared effect row per observation")
         noise = (np.diag(c) if c.ndim == 1 else c) - effects @ effects.T
     if noise.ndim == 2:
-        # Subtraction can leave rounding noise where two rows share only
-        # the declared Gaussian effects. Compare in correlation units.
-        std = np.sqrt(abs(c if c.ndim == 1 else c.diagonal()))
-        tol = 16 * _EPS * max(1, effects.shape[1]) * std[:, None] * std
+        if shared is None:
+            std = np.sqrt(abs(c.diagonal()))
+            tol = 16 * _EPS * std[:, None] * std
+        else:
+            # C and FFᵀ can sum the same source products in different
+            # orders. Disjoint sources contribute no cancellation error.
+            scale = abs(effects)
+            tol = 16 * _EPS * effects.shape[1] * (scale @ scale.T)
+        small = abs(noise) <= tol
         outside = index[:, None] != index
-        if np.any(abs(noise[outside]) > tol[outside]):
+        if not np.all(small[outside]):
             raise ValueError(
                 "Cross-group covariance requires shared effects or a common group"
             )
         noise[outside] = 0
+
+        if allow_singular and shared is not None:
+            # A zero variance requires a zero row and column. Leave any
+            # resolvable covariance for the semidefinite factorisation.
+            wholly_shared = small.all(axis=0) & small.all(axis=1)
+            noise[wholly_shared, :] = 0
+            noise[:, wholly_shared] = 0
     return noise, effects
 
 
@@ -344,8 +356,10 @@ def adjust_huber(
     shared : array_like of shape (n, k), optional
         Signed responses F in observation units to independent standard
         normal sources already in C. The remaining covariance C - FFᵀ
-        must be positive definite and block diagonal by group. By default
-        there are no shared sources.
+        must be positive definite and block diagonal by group. The
+        roundoff allowance between groups is proportional to the sum of
+        absolute source products for the two rows. By default there are
+        no shared sources.
 
     Returns
     -------

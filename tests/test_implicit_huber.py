@@ -43,6 +43,93 @@ def test_level_with_shared_source():
     )
 
 
+@pytest.mark.parametrize("scale", [1, 1000])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("excess", [0, 4 * np.finfo(float).eps])
+def test_wholly_shared_height(scale, reverse, excess):
+    # Two equally precise heights in metres or millimetres. The second
+    # variance is entirely due to the 0.1 mm and 0.2 mm source responses.
+    shared = scale * np.array([[0, 0], [1e-4, 2e-4]])
+    if reverse:
+        shared = shared[:, ::-1]
+    variance = 5e-8 * scale**2
+    fit = adjust_implicit_huber(
+        level,
+        [0],
+        [0, 2e-4 * scale],
+        [variance, variance * (1 + excess)],
+        shared=shared,
+    )
+
+    # The mean has half the input variance. Allow a few rounding steps
+    # for unit conversion and the dense solve, but no independent mode.
+    assert_allclose(fit.parameters, [1e-4 * scale], rtol=1e-14)
+    assert_allclose(fit.covariance, [[variance / 2]], rtol=1e-14)
+    assert_allclose(
+        fit.source_offsets, [0.4, 0.2] if reverse else [0.2, 0.4], rtol=1e-14
+    )
+    assert fit.radii[1] == 0
+
+
+def test_shared_row_in_correlated_group():
+    # The shared error enters twice with opposite sign in the second
+    # reading. Only that reading has additional independent unit noise.
+    shared = [[0.1, 0.2], [-0.2, -0.4]]
+    covariance = [[0.05, -0.1], [-0.1, 1.2]]
+    fit = adjust_implicit_huber(
+        level, [0], [0, 1], covariance, groups=[0, 0], shared=shared
+    )
+
+    # A weight t on the second reading gives variance (1-3t)²/20 + t².
+    # Minimise at t=3/29. Allow rounding in the small dense solve.
+    assert_allclose(fit.parameters, [3 / 29], rtol=1e-14)
+    assert_allclose(fit.covariance, [[1 / 29]], rtol=1e-14)
+    assert_allclose(fit.radii, [20 / 29], rtol=1e-14)
+
+
+@pytest.mark.parametrize("variance, cross", [(0.05 - 1e-12, -0.1), (0.05, -0.100001)])
+def test_inconsistent_shared_variance_or_covariance(variance, cross):
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        adjust_implicit_huber(
+            level,
+            [0],
+            [0, 1],
+            [[variance, cross], [cross, 1.2]],
+            groups=[0, 0],
+            shared=[[0.1, 0.2], [-0.2, -0.4]],
+        )
+
+
+def test_no_cancellation_between_disjoint_sources():
+    # There is no shared product to explain the off-diagonal entry.
+    # Dropping it would hide a covariance with an exact independent row.
+    covariance = [[1, 1e-15], [1e-15, 1]]
+    with pytest.raises(ValueError, match="Cross-group"):
+        adjust_implicit_huber(level, [0], [0, 1], covariance, shared=[[1], [0]])
+
+
+def test_small_resolvable_independent_variance():
+    # An exactly representable independent variance remains after removing
+    # the shared source. Its standardised correction is sqrt(v)/(2+v).
+    v = 2.0**-40
+    fit = adjust_implicit_huber(level, [0], [1, 0], [1 + v, 1], shared=[[1], [0]])
+    assert_allclose(fit.radii[0], np.sqrt(v) / (2 + v), rtol=1e-14)
+
+
+def test_small_variance_with_resolvable_covariance():
+    # One unit of shared variance leaves a single floating-point step.
+    # Its correlation of 1/2 with the other reading resolves the remainder.
+    v, cross = 2.0**-52, 2.0**-27
+    covariance = [[1 + v, cross], [cross, 1]]
+    fit = adjust_implicit_huber(
+        level, [0], [0, 1], covariance, groups=[0, 0], shared=[[1], [0]]
+    )
+
+    # Minimum variance of a weighted mean, allowing dense solve roundoff.
+    expected = (1 + v - cross**2) / (2 + v - 2 * cross)
+    assert_allclose(fit.covariance, [[expected]], rtol=1e-14)
+
+
 def slope(x, measured):
     y, h = measured.reshape(2, -1)
     b = np.column_stack((-np.eye(len(y)), x[0] * np.eye(len(y))))
