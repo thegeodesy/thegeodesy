@@ -6,7 +6,7 @@ import numpy as np
 from scipy.sparse import diags
 
 from thegeodesy.data import ObservationVector
-from thegeodesy.metrology import propagate
+from thegeodesy.metrology import QuantityState, propagate
 
 from ._scalar import _check_rows
 from ._sites import FieldSites
@@ -106,6 +106,15 @@ def _plain_matrix(value):
             _plain_matrix(item)
 
 
+def _same_measurement(a, b):
+    if a is b:
+        return True
+    if not np.array_equal(a.nominal.magnitude, b.nominal.magnitude):
+        return False
+    # Avoid squaring the responses. Tiny nonzero differences can underflow.
+    return not any(np.any(e.data) for e in QuantityState.capture(a - b).effects)
+
+
 def rotate(samples, matrix, *, frame):
     """Express vectors or tensors in another orthonormal basis.
 
@@ -168,6 +177,11 @@ def rotate(samples, matrix, *, frame):
     x = np.column_stack([row.values.nominal.magnitude for row in rows])
     if isinstance(samples, TensorSamples):
         r = np.einsum("nik,njl->nijkl", r, r).reshape(n, 9, 9)
+        # R (a I) Rᵀ = a I exactly. A round-off residual would leak an
+        # unresolved common diagonal into all the mixed partials.
+        if all(_same_measurement(rows[0].values, rows[k].values) for k in (4, 8)):
+            r[:, :, [0, 4, 8]] = 0
+            r[:, [0, 4, 8], 0] = 1
     y = np.einsum("nij,nj->ni", r, x)
     result = []
     for i, values in enumerate(y.T):
