@@ -1,6 +1,6 @@
 """Components and fixed changes of orthonormal basis."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.sparse import diags
@@ -11,10 +11,15 @@ from thegeodesy.metrology import QuantityState, propagate
 from ._scalar import _check_rows
 from ._sites import FieldSites
 
+# Absolute allowance for products of a few binary64 orthogonal matrices.
+_ROTATION_ATOL = 1e-13
 
-def _validated(sites, components, frame, size):
+
+def _validated(sites, components, frame, size, axes):
     if not isinstance(frame, str) or not frame or frame.strip() != frame:
         raise ValueError("Supply a component frame")
+    if axes is not None and frame == sites.frame:
+        raise ValueError("Return to body-fixed axes before using the site frame")
     if not isinstance(components, tuple | list) or len(components) != size:
         raise ValueError(f"Supply {size} ordered component vectors")
     for row in components:
@@ -58,10 +63,13 @@ class VectorSamples:
     sites: FieldSites
     components: tuple[ObservationVector, ...]
     frame: str
+    _axes: np.ndarray | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self):
         object.__setattr__(
-            self, "components", _validated(self.sites, self.components, self.frame, 3)
+            self,
+            "components",
+            _validated(self.sites, self.components, self.frame, 3, self._axes),
         )
 
 
@@ -90,11 +98,53 @@ class TensorSamples:
     sites: FieldSites
     components: tuple[ObservationVector, ...]
     frame: str
+    _axes: np.ndarray | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self):
         object.__setattr__(
-            self, "components", _validated(self.sites, self.components, self.frame, 9)
+            self,
+            "components",
+            _validated(self.sites, self.components, self.frame, 9, self._axes),
         )
+
+
+def _common_axes(*samples):
+    """Retain known body-relative axes when combining like components."""
+    if any(sample.frame != samples[0].frame for sample in samples):
+        raise ValueError("Use the same component frame")
+
+    known = (s._axes for s in samples if s._axes is not None)
+    first = lower = upper = next(known, None)
+    # Compare the full spread. Pairwise agreement with the previous
+    # sample would make acceptance depend on the order of addition.
+    for axes in known:
+        lower = np.minimum(lower, axes)
+        upper = np.maximum(upper, axes)
+        if np.any(upper - lower > _ROTATION_ATOL):
+            raise ValueError("Conflicting axes for the same component frame")
+    return first
+
+
+def _rotated_axes(samples, rotation, frame):
+    if frame == samples.frame:
+        if np.any(rotation != np.eye(3)):
+            raise ValueError("A change of axes needs a different component frame")
+        return samples._axes
+
+    if samples.frame == samples.sites.frame:
+        axes = rotation
+    elif samples._axes is not None:
+        axes = rotation @ samples._axes
+    else:
+        # A caller may supply local components directly, without a known
+        # relationship to body axes. The supplied transformation defines it.
+        return None
+
+    if frame == samples.sites.frame:
+        if not np.allclose(axes, np.eye(3), atol=_ROTATION_ATOL, rtol=0):
+            raise ValueError("Rotation does not return to the body-fixed frame")
+        return None
+    return np.frombuffer(axes.tobytes(), dtype=axes.dtype).reshape(axes.shape)
 
 
 def _plain_matrix(value):
@@ -127,7 +177,10 @@ def rotate(samples, matrix, *, frame):
         in site order. Each row gives a new axis in old coordinates.
         Propagation holds these axes fixed, including for local bases.
     frame : str
-        Name of the target component basis.
+        Name of the target component basis. Retain the current name
+        only for an identity rotation at every site. When rotating from
+        body-fixed axes, the cumulative rotation must return to those
+        axes before reusing the site frame name.
 
     Returns
     -------
@@ -138,7 +191,8 @@ def rotate(samples, matrix, *, frame):
     Raises
     ------
     TypeError, ValueError
-        For incompatible samples or matrices, including reflections.
+        For incompatible samples, inconsistent frames or invalid matrices,
+        including reflections.
 
     Examples
     --------
@@ -164,14 +218,18 @@ def rotate(samples, matrix, *, frame):
     n = len(samples.sites.ids)
     if r.dtype.kind not in "iuf" or r.shape not in ((3, 3), (n, 3, 3)):
         raise ValueError("Supply one real 3 by 3 rotation or one per site")
-    r = np.broadcast_to(r.astype(float), (n, 3, 3))
+    r = r.astype(float)
     # Allow round-off from a small number of binary64 rotations.
     if (
         not np.isfinite(r).all()
-        or not np.allclose(r @ r.swapaxes(1, 2), np.eye(3), atol=1e-13, rtol=0)
+        or not np.allclose(
+            r @ r.swapaxes(-1, -2), np.eye(3), atol=_ROTATION_ATOL, rtol=0
+        )
         or np.any(np.linalg.det(r) < 0)
     ):
         raise ValueError("Expected proper orthogonal rotations")
+    axes = _rotated_axes(samples, r, frame)
+    r = np.broadcast_to(r, (n, 3, 3))
     rows = samples.components
     unit = rows[0].values.nominal.units
     x = np.column_stack([row.values.nominal.magnitude for row in rows])
@@ -191,4 +249,4 @@ def rotate(samples, matrix, *, frame):
             if r[:, i, j].any()
         )
         result.append(replace(rows[i], values=propagate(values * unit, *paths)))
-    return replace(samples, components=tuple(result), frame=frame)
+    return replace(samples, components=tuple(result), frame=frame, _axes=axes)

@@ -10,7 +10,7 @@ from scipy.sparse import csr_matrix
 
 from thegeodesy.metrology import Quantity
 
-from ._components import TensorSamples, VectorSamples
+from ._components import TensorSamples, VectorSamples, _common_axes
 from ._derivatives import ScalarDerivatives, VectorDerivatives
 from ._scalar import ScalarSamples
 
@@ -73,11 +73,12 @@ def _sum(samples, weights):
         raise ValueError("Use the same dated site collection")
     if isinstance(first, ScalarSamples):
         return replace(first, rows=_combine_rows([s.rows for s in samples], weights))
-    if any(sample.frame != first.frame for sample in samples):
-        raise ValueError("Use the same component frame")
+    axes = _common_axes(*samples)
     parts = zip(*(s.components for s in samples), strict=True)
     return replace(
-        first, components=tuple(_combine_rows(rows, weights) for rows in parts)
+        first,
+        components=tuple(_combine_rows(rows, weights) for rows in parts),
+        _axes=axes,
     )
 
 
@@ -96,7 +97,8 @@ def combine(*samples, weights=None):
     ----------
     *samples : ScalarSamples, VectorSamples, TensorSamples, ScalarDerivatives or VectorDerivatives
         One or more objects of the same type with the same FieldSites
-        instance, mask and component frame. Evaluate all models on that
+        instance, mask and component frame. Known rotations from body
+        axes must agree at each site. Evaluate all models on that
         collection first. Units must be linear and convertible.
     weights : sequence of float, optional
         Exact finite dimensionless factors in input order. Defaults to

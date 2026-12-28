@@ -115,3 +115,39 @@ def test_shared_fractional_scale_cancels_in_gravity():
     y = radial_gravity(monopole(points(xyz), gm, body="test"))
     assert y.potential.values.uncertainty.missing
     assert y.inward.values.uncertainty.std.magnitude[0] == 0
+
+
+def test_rotate_back_to_body_axes_before_projection():
+    sites = points([5, 0, 0] * u.km, [0, 5, 0] * u.km)
+    gravity = monopole(sites, 0.25 * u.km**3 / u.s**2, body="test")
+    half_turn = np.diag([-1, -1, 1])
+    rotations = [np.eye(3), half_turn]
+
+    with pytest.raises(ValueError, match="frame"):
+        gravity.in_frame(rotations, frame=sites.frame)
+
+    local = gravity.in_frame(rotations, frame="local")
+    with pytest.raises(ValueError, match="body-fixed"):
+        radial_gravity(local)
+    with pytest.raises(ValueError, match="frame"):
+        local.in_frame(np.eye(3), frame=sites.frame)
+
+    # The permutation and half-turn do not commute. Undo them together.
+    # GM/r² is 10 m/s² at both sites.
+    cycle = np.eye(3)[[1, 2, 0]]
+    tilted = local.in_frame(cycle, frame="tilted")
+    restored = tilted.in_frame(rotations @ cycle.T, frame=sites.frame)
+    projected = radial_gravity(restored).inward.values
+    np.testing.assert_allclose(projected.nominal.m_as(u.m / u.s**2), 10, rtol=2e-15)
+
+
+def test_incompatible_rotations_with_one_name():
+    sites = points([5, 0, 0] * u.km)
+    field = monopole(sites, 0.25 * u.km**3 / u.s**2, body="test")
+    first = field.in_frame(np.diag([-1, -1, 1]), frame="local")
+    second = field.in_frame(np.diag([1, -1, -1]), frame="local")
+
+    with pytest.raises(ValueError, match="frame"):
+        combine(first, second)
+    with pytest.raises(ValueError, match="frame"):
+        replace(first, hessian=second.hessian)
