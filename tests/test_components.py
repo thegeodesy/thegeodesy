@@ -5,7 +5,7 @@ import pytest
 
 from thegeodesy import u
 from thegeodesy.data import ObservationVector
-from thegeodesy.fields import FieldSites, TensorSamples, VectorSamples, rotate
+from thegeodesy.fields import FieldSites, TensorSamples, VectorSamples, combine, rotate
 from thegeodesy.geometry import Ellipsoid, Position, Site
 from thegeodesy.metrology import Quantity
 from thegeodesy.referencing import Epoch
@@ -97,3 +97,28 @@ def test_affine_temperature_component(sites):
     temperature = row(Quantity.exact(u.Quantity([12, 14], u.degC)))
     with pytest.raises(ValueError, match="linear"):
         VectorSamples(sites, (temperature,) * 3, "F")
+
+
+@pytest.mark.parametrize(("kind", "size"), [(VectorSamples, 3), (TensorSamples, 9)])
+def test_unchanged_frame_requires_identity(sites, kind, size):
+    zero = row(Quantity.exact([0, 0] * u.m))
+    samples = kind(sites, (zero,) * size, "local")
+
+    assert rotate(samples, np.eye(3), frame="local").frame == "local"
+    with pytest.raises(ValueError, match="frame"):
+        rotate(samples, np.diag([-1, -1, 1]), frame="local")
+
+
+def test_frame_comparison_is_independent_of_summation_order(sites):
+    row_x = row(Quantity.exact([1, 2] * u.m))
+    v = VectorSamples(sites, (row_x,) * 3, sites.frame)
+
+    def local(angle):
+        c, s = np.cos(angle), np.sin(angle)
+        return rotate(v, [[c, -s, 0], [s, c, 0], [0, 0, 1]], frame="local")
+
+    # Adjacent changes lie within the 1e-13 allowance, the full span does not.
+    a, b, c = map(local, [0, 8e-14, 1.6e-13])
+    for args in ((a, b, c), (a, c, b), (b, a, c)):
+        with pytest.raises(ValueError, match="frame"):
+            combine(*args)

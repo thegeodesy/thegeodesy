@@ -4,7 +4,13 @@ from dataclasses import dataclass, replace
 
 from thegeodesy import u
 
-from ._components import TensorSamples, VectorSamples, _same_measurement, rotate
+from ._components import (
+    TensorSamples,
+    VectorSamples,
+    _common_axes,
+    _same_measurement,
+    rotate,
+)
 from ._scalar import ScalarSamples
 
 
@@ -62,8 +68,8 @@ class ScalarDerivatives:
             _check(self.samples, self.gradient, VectorSamples, 1)
         if self.hessian is not None:
             _check(self.samples, self.hessian, TensorSamples, 2)
-            if self.gradient is not None and self.gradient.frame != self.hessian.frame:
-                raise ValueError("Use one derivative frame")
+            if self.gradient is not None:
+                _common_axes(self.gradient, self.hessian)
             rows = self.hessian.components
             for i, j in ((1, 3), (2, 6), (5, 7)):
                 if not _same_measurement(rows[i].values, rows[j].values):
@@ -78,7 +84,8 @@ class ScalarDerivatives:
             Exact proper rotation of shape (3, 3) or (n, 3, 3) as in
             `rotate`. Both derivative indices use the same rotation.
         frame : str
-            Name of the new orthonormal basis.
+            Name of the new orthonormal basis, subject to the frame checks
+            in `rotate`.
 
         Returns
         -------
@@ -133,8 +140,7 @@ class VectorDerivatives:
             raise TypeError("Expected vector samples")
         if self.jacobian is not None:
             _check(self.samples, self.jacobian, TensorSamples, 1)
-            if self.samples.frame != self.jacobian.frame:
-                raise ValueError("Use one derivative frame")
+            _common_axes(self.samples, self.jacobian)
 
     def in_frame(self, matrix, *, frame):
         """Rotate the vector and its available Jacobian.
@@ -145,7 +151,8 @@ class VectorDerivatives:
             Exact proper rotation of shape (3, 3) or (n, 3, 3) as in
             `rotate`. Both derivative indices use the same rotation.
         frame : str
-            Name of the new orthonormal basis.
+            Name of the new orthonormal basis, subject to the frame checks
+            in `rotate`.
 
         Returns
         -------
