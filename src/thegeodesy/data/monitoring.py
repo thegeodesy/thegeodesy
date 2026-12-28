@@ -1,7 +1,6 @@
 """Run one registered source check at a time and emit sanitised evidence."""
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -14,9 +13,9 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from urllib.error import HTTPError
 
-MODES = ("daily", "weekly", "monthly", "candidate")
-LEVELS = ("L1", "L2", "L3", "L4", "L5")
-TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:+-]{0,100}")
+from ._evidence import binding, check_report, environment, manual_review, read_json
+from ._resources import LEVELS, MODES, TOKEN, Resource, contract, inventory_id, missing
+
 FAILURES = {"unavailable", "access", "content", "format", "stale", "unknown", "failed"}
 
 
@@ -30,6 +29,8 @@ def validate(inventory):
     for key, item in inventory.items():
         if not TOKEN.fullmatch(key) or key == "all":
             raise ValueError("Invalid resource key")
+        if not isinstance(item, Resource):
+            raise ValueError("Expected a versioned resource")
         if not item["provider"] or not item["edition"]:
             raise ValueError("Missing resource identity")
         if item["access"] not in {"public", "manual"}:
@@ -57,7 +58,7 @@ def delay(error, attempt):
     return max(0, seconds) if math.isfinite(seconds) and seconds <= 30 else None
 
 
-def sanitise(result):
+def sanitise(result, required=LEVELS):
     levels = dict.fromkeys(LEVELS, "untested")
     for key, value in result["levels"].items():
         if key not in levels or value not in {
@@ -76,10 +77,9 @@ def sanitise(result):
         raise RuntimeError("Unknown outcome")
     if "failed" in levels.values() and status not in FAILURES:
         status = "failed"
-    if status == "healthy" and (
+    if status in {"healthy", "degraded"} and (
         levels["L1"] != "passed"
-        or "unverified" in levels.values()
-        or "partial" in levels.values()
+        or any(levels[k] in ("unverified", "partial") for k in required)
     ):
         status = "partial"
     metrics = {}
@@ -97,12 +97,13 @@ def sanitise(result):
     return dict(status=status, levels=levels, metrics=metrics, freshness=freshness)
 
 
-def inspect_source(key, mode, probe):
+def inspect_source(key, mode, probe, *, required=LEVELS, limit=None):
     """Retry transient failures only. Never record exception bodies or URLs."""
     http_status = None
-    for attempt in range(1, 4):
+    limit = limit or (1 if mode in ("monthly", "candidate") else 3)
+    for attempt in range(1, limit + 1):
         try:
-            result = sanitise(probe(key, mode))
+            result = sanitise(probe(key, mode), required)
             if attempt > 1 and result["status"] == "healthy":
                 result["status"] = "degraded"
             return dict(result, attempts=attempt)
@@ -123,7 +124,7 @@ def inspect_source(key, mode, probe):
             else:
                 status = "unavailable"
                 wait = delay(error, attempt)
-                if attempt < 3 and wait is not None:
+                if attempt < limit and wait is not None:
                     time.sleep(wait)
                     continue
         except ValueError:
@@ -141,10 +142,49 @@ def inspect_source(key, mode, probe):
     )
 
 
+def transfer_exit(fetch):
+    """Run an isolated fetch and encode its failure without disclosing error text."""
+    import errno
+
+    try:
+        fetch()
+    except PermissionError:
+        return 21
+    except ValueError:
+        return 20
+    except OSError as error:
+        if error.errno == errno.EFBIG:
+            return 20
+        if error.errno in (errno.ENOSPC, errno.EROFS):
+            return 23
+        return 22
+    except Exception:
+        return 23
+    return 0
+
+
+def check_transfer(code):
+    """Translate a child acquisition status into a monitoring exception."""
+    if code == 0:
+        return
+    if code == 20:
+        raise ValueError("Invalid archive")
+    if code == 21:
+        raise PermissionError("Provider access changed")
+    if code == 22:
+        raise OSError("Transfer failed")
+    raise ChildFailure("Isolated check failed")
+
+
+class ChildFailure(Exception):
+    """The isolated process could not qualify the requested archive."""
+
+
 def observe(key, item, mode, probe, previous):
+    """Record one observation and resolve incidents only with matching evidence."""
     start = time.monotonic()
     stamp = now()
-    identity = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+    identity = contract(item)
     if previous.get("identity") != identity:
         previous = {}
     if item["access"] == "manual":
@@ -152,43 +192,80 @@ def observe(key, item, mode, probe, previous):
             status="manual", attempts=0, levels=dict.fromkeys(LEVELS, "untested")
         )
     else:
-        result = inspect_source(key, mode, probe)
+        result = inspect_source(
+            key,
+            mode,
+            probe,
+            required=item["required"][mode],
+            limit=item["attempts"][mode],
+        )
+    gaps = missing(item, mode, result)
+    levels = result["levels"]
+    for k, category in (("L3", "content"), ("L4", "format"), ("L5", "failed")):
+        if k in gaps and levels[k] == "passed":
+            levels[k] = "failed"
+            result["status"] = category
+    if item["access"] == "public" and result["status"] not in FAILURES:
+        if gaps or result["status"] == "manual":
+            result["status"] = "unknown"
     status = result["status"]
     success = previous.get("last_success", {}).copy()
-    for level, outcome in result["levels"].items():
-        if outcome == "passed":
+    for level, outcome in levels.items():
+        if outcome == "passed" and level not in gaps:
             success[level] = stamp
-    old = previous.get("status")
-    count = previous.get("consecutive", 0) + 1 if old == status else 1
-    event = None
-    incidents = set(previous.get("incidents", []))
-    if status in FAILURES:
-        if status not in incidents and count >= (2 if status == "unavailable" else 1):
-            incidents.add(status)
-            event = "opened"
-    elif incidents:
-        resolved = set()
-        if status in ("healthy", "degraded"):
-            resolved = incidents.copy()
-        elif result["levels"]["L1"] == "passed":
-            resolved.add("unavailable")
-            if result["levels"]["L2"] == "passed":
-                resolved.add("access")
-            if result.get("freshness") == "fresh":
-                resolved.add("stale")
-        if incidents & resolved:
-            event = "recovered"
-            incidents -= resolved
+    count = (
+        previous.get("consecutive", 0) + 1 if previous.get("status") == status else 1
+    )
+    incidents = previous.get("incident_levels", {}).copy()
+    opened = []
+    recovered = []
+    for failure, required in list(incidents.items()):
+        if status == failure:
+            continue
+        if all(
+            (
+                result.get("freshness") == "fresh"
+                if k == "freshness"
+                else levels[k] == "passed"
+            )
+            and k not in gaps
+            for k in required
+        ):
+            recovered.append(failure)
+            del incidents[failure]
+    if status in FAILURES and count >= (2 if status == "unavailable" else 1):
+        affected = [k for k, v in levels.items() if v == "failed"]
+        if not affected:
+            affected = {
+                "access": ["L2"],
+                "unavailable": ["L1"],
+                "stale": ["freshness"],
+                "format": ["L4"] if "L4" in item["required"][mode] else ["L2"],
+                "content": ["L3"] if "L3" in item["required"][mode] else ["L2"],
+            }.get(status, gaps or list(item["required"][mode]))
+        if status not in incidents:
+            opened.append(status)
+        incidents[status] = sorted(set(incidents.get(status, [])) | set(affected))
+    event = "opened" if opened else "recovered" if recovered else None
     history = previous.get("history", [])[-34:]
     history.append(dict(at=stamp, status=status, event=event))
+    attempts = result["attempts"]
     return dict(
         result,
         identity=identity,
+        contract=item["contract"],
+        adapter=item["adapter"],
+        required=list(item["required"][mode]),
+        missing=gaps,
+        reserved_bytes=attempts * item["budget_bytes"],
         incidents=sorted(incidents),
+        incident_levels=incidents,
+        opened=opened,
+        recovered=recovered,
         provider=item["provider"],
         edition=item["edition"],
         access=item["access"],
-        reason=item.get("reason"),
+        reason=item["reason"],
         last_attempt=stamp,
         last_success=success,
         seconds=round(time.monotonic() - start, 3),
@@ -221,6 +298,8 @@ def run(providers, workflows):
     validate(inventory)
     parser.add_argument("--entry", choices=["all", *inventory], default="all")
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--distributions", type=Path)
+    parser.add_argument("--manifest", type=Path)
     parser.add_argument("--output", type=Path, default=Path("report.json"))
     args = parser.parse_args()
     if args.mode == "inventory":
@@ -229,18 +308,31 @@ def run(providers, workflows):
             options = re.findall(r'^ +- "([^"]+)"$', path.read_text(), re.MULTILINE)
             if sorted(options) != sorted(inventory):
                 raise ValueError("Dispatch choices disagree with source inventory")
+        if args.manifest:
+            args.manifest.write_text(
+                json.dumps(
+                    dict(project=providers.PROJECT, inventory=inventory),
+                    allow_nan=False,
+                )
+            )
         print(*inventory, sep="\n")
         return
     previous = {}
-    if args.previous and args.previous.exists():
-        prior = json.loads(args.previous.read_text())
-        if (
-            prior.get("project") == providers.PROJECT
-            and prior.get("schema") == 1
-            and prior["mode"] == args.mode
-            and prior["trigger"] == "schedule"
-        ):
+    gap = None
+    if os.getenv("GITHUB_EVENT_NAME") == "schedule":
+        if args.entry != "all" or not args.previous:
+            raise ValueError("Scheduled checks require complete history")
+        prior = read_json(args.previous.read_text())
+        if prior == {"history_unavailable": True}:
+            gap = os.environ["GITHUB_RUN_ID"]
+        elif prior != {"bootstrap": True}:
+            check_report(prior, providers.PROJECT, args.mode, inventory, previous=True)
+            if prior["run"] == os.getenv("GITHUB_RUN_ID"):
+                raise ValueError("Cannot replay this run")
             previous = prior["resources"]
+            gap = prior["history_gap"]
+            if gap and os.getenv("SOURCE_HISTORY_ACK") == args.mode + "-" + gap:
+                gap = None
     try:
         installed = version(providers.PROJECT)
     except PackageNotFoundError:
@@ -249,7 +341,10 @@ def run(providers, workflows):
         project=providers.PROJECT,
         installed=installed,
         foundation=version("thegeodesy"),
-        schema=1,
+        schema=2,
+        history_gap=gap,
+        inventory=inventory_id(inventory),
+        attempt=os.getenv("GITHUB_RUN_ATTEMPT", "1"),
         mode=args.mode,
         started=now(),
         trigger=os.getenv("GITHUB_EVENT_NAME", "local"),
@@ -257,7 +352,21 @@ def run(providers, workflows):
         run=os.getenv("GITHUB_RUN_ID", "local"),
         resources={},
     )
-    failed = False
+    reviews = {}
+    receipts = {}
+    if args.mode == "candidate":
+        report["dependencies"] = environment()
+        report["scope"] = "diagnostic"
+        if args.distributions:
+            if args.entry != "all" or installed == "uninstalled":
+                raise ValueError("Candidate requires full installed coverage")
+            report["artifacts"] = binding(args.distributions, providers.PROJECT)
+            report["scope"] = "release"
+            receipts = read_json(os.getenv("SOURCE_RECEIPTS") or "{}")
+            reviews = read_json(os.getenv("SOURCE_REVIEWS") or "{}")
+    failed = bool(gap)
+    if gap:
+        print("::error::Missing scheduled history. Review gap", args.mode, gap)
     for key, item in inventory.items():
         if args.entry not in ("all", key):
             continue
@@ -267,8 +376,18 @@ def run(providers, workflows):
         if row["event"] and os.getenv("GITHUB_ACTIONS") == "true":
             severity = "warning" if row["event"] == "opened" else "notice"
             print(f"::{severity}::{key} {row['event']} ({row['status']})")
-        failed |= row["status"] in FAILURES or bool(row["incidents"])
-        if args.mode == "candidate" and row["status"] not in ("healthy", "degraded"):
+        if item["access"] == "manual":
+            if args.mode == "candidate":
+                record = reviews.get(key)
+                if manual_review(record, item, report["revision"], receipts.get(key)):
+                    row["review"] = dict(record, evidence_sha256=receipts[key])
+                else:
+                    failed = True
+        elif (
+            row["status"] not in ("healthy", "degraded")
+            or row["incidents"]
+            or row["missing"]
+        ):
             failed = True
     report["completed"] = now()
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")

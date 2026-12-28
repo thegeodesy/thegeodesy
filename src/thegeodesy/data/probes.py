@@ -8,7 +8,7 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ._datasets import TransferError
-from ._retrieval import _pooch, _validate_url, fetch_snapshot
+from ._retrieval import _bounded, _pooch, _validate_url, fetch_snapshot
 
 
 class _Redirect(HTTPRedirectHandler):
@@ -160,38 +160,7 @@ def snapshot(url, *, max_bytes, sha256=None):
 
 
 def _transport(size):
-    """Use Pooch with the exact HTTP framing of the registered provider files."""
-    pooch = _pooch()
-
-    def require_size(response, **kwargs):
-        try:
-            if response.status_code != 200:
-                raise HTTPError(
-                    response.url,
-                    response.status_code,
-                    "Provider response",
-                    response.headers,
-                    None,
-                )
-            headers = response.headers
-            _reject_page(headers)
-            if (
-                headers.get("Content-Length") != str(size)
-                or headers.get("Transfer-Encoding")
-                or headers.get("Content-Encoding", "identity").lower() != "identity"
-            ):
-                raise ValueError("Unexpected provider file size or encoding")
-        except Exception:
-            response.close()
-            raise
-
-    return pooch.HTTPDownloader(
-        timeout=45,
-        chunk_size=65536,
-        allow_redirects=False,
-        headers={"Accept-Encoding": "identity"},
-        hooks={"response": require_size},
-    )
+    return _bounded(size, exact=True, strict=True)
 
 
 @contextmanager

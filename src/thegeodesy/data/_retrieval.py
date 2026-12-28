@@ -60,7 +60,9 @@ class _LimitedOutput:
         self.stream.flush()
 
 
-def _bounded(limit):
+def _bounded(limit, *, exact=False, strict=False, redirects=False, progress=False):
+    """Stream at most limit decoded bytes, including for chunked responses."""
+
     def transfer(url, output, registry):
         length = None
 
@@ -70,7 +72,15 @@ def _bounded(limit):
                 if response.status_code in (401, 403, 407, 451):
                     raise PermissionError("Provider authentication required")
                 if 300 <= response.status_code < 400:
-                    raise PermissionError("Provider endpoint changed")
+                    if not redirects:
+                        raise PermissionError("Provider endpoint changed")
+                    from urllib.parse import urljoin
+
+                    target = response.headers.get("Location")
+                    if not target:
+                        raise ValueError("Missing redirect target")
+                    _validate_url(urljoin(response.url, target))
+                    return
                 if response.status_code in (408, 429) or response.status_code >= 500:
                     error = OSError("Provider temporarily unavailable")
                     error.retry_after = response.headers.get("Retry-After")
@@ -82,9 +92,23 @@ def _bounded(limit):
                     != "identity"
                 ):
                     raise ValueError("Unexpected content encoding")
+                if exact:
+                    media = (
+                        response.headers.get("Content-Type", "")
+                        .partition(";")[0]
+                        .strip()
+                        .lower()
+                    )
+                    if media in ("text/html", "application/xhtml+xml"):
+                        raise PermissionError("Unexpected access page")
+                if strict and (
+                    "Content-Length" not in response.headers
+                    or response.headers.get("Transfer-Encoding")
+                ):
+                    raise ValueError("Expected fixed HTTP framing")
                 if "Content-Length" in response.headers:
                     length = int(response.headers["Content-Length"])
-                    if not 0 <= length <= limit:
+                    if not 0 <= length <= limit or (exact and length != limit):
                         raise ValueError("Transfer exceeds byte limit")
             except Exception:
                 response.close()
@@ -93,7 +117,8 @@ def _bounded(limit):
         transport = _pooch().HTTPDownloader(
             timeout=45,
             chunk_size=65536,
-            allow_redirects=False,
+            allow_redirects=redirects,
+            progressbar=progress,
             headers={
                 "Accept-Encoding": "identity",
                 "User-Agent": "thegeodesy (+https://github.com/thegeodesy/thegeodesy)",
@@ -102,7 +127,9 @@ def _bounded(limit):
         )
         with Path(output).open("wb") as stream:
             transport(url, _LimitedOutput(stream, limit), registry)
-            if length is not None and stream.tell() != length:
+            if (length is not None and stream.tell() != length) or (
+                exact and stream.tell() != limit
+            ):
                 raise ValueError("Incomplete transfer")
 
     return transfer

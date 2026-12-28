@@ -10,6 +10,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import providers
 
+from thegeodesy.data.sinex import _covariance
+
 
 def _bulletin(ut1_end=2):
     records = []
@@ -108,7 +110,7 @@ def test_no_partial_integrity():
         with pytest.raises(ValueError, match="changed"):
             providers.probe("JTRF2020-SINEX", "candidate")
     with pytest.raises(ValueError, match="Incomplete"):
-        providers._covariance(raw)
+        _covariance(raw)
 
 
 def test_transfer_limits():
@@ -151,7 +153,9 @@ def test_complete_transfers_use_shared_snapshots():
             source = inventory[key]
             providers._transfer(source, False)
             assert fetch.call_args == call(
-                source["url"], max_bytes=source["budget"], sha256=source.get("sha256")
+                source["url"],
+                max_bytes=source["budget_bytes"],
+                sha256=source.get("sha256"),
             )
         assert fetch.call_count == 4
 
@@ -206,7 +210,7 @@ def test_sinex_lower_triangle_requires_every_coordinate_once():
         return gzip.compress(raw)
 
     valid = b" 2 1 0.2D-6 1.0D-6\n 1 1 2.0D-6\n"
-    assert providers._covariance(solution(valid), order=2) == 3
+    assert _covariance(solution(valid), order=2) == 3
     for rows in (
         b" 2 1 1.0 2.0\n 2 1 3.0\n",
         b" 1 1 1.0 2.0\n 2 1 3.0\n",
@@ -214,7 +218,7 @@ def test_sinex_lower_triangle_requires_every_coordinate_once():
         b" 1 1 1.0\n 2 2 2.0\n",
     ):
         with pytest.raises(ValueError):
-            providers._covariance(solution(rows), order=2)
+            _covariance(solution(rows), order=2)
 
 
 def test_ign_solution_identity_and_completeness():

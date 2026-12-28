@@ -1,8 +1,8 @@
 """Scheduled Earth orientation and terrestrial frame checks on public data."""
 
-import gzip
-import io
+import json
 import math
+import os
 import re
 import zlib
 from datetime import UTC, date, datetime, timedelta
@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from thegeodesy.data import probes
+from thegeodesy.data.monitoring import Resource
 
 PROJECT = "thegeodesy"
 
@@ -90,13 +91,14 @@ _DISCOVERY = {
 
 def inventory():
     """List fixed endpoints with operational limits for this monitor."""
+    approved = json.loads(os.getenv("SOURCE_APPROVALS") or "{}")
     sources = {
         key: dict(
             provider=provider,
             edition=edition,
             url=url,
             capability="discovery",
-            budget=256 * 1024,
+            budget_bytes=256 * 1024,
         )
         for key, (provider, edition, url, _) in _DISCOVERY.items()
     }
@@ -107,29 +109,42 @@ def inventory():
         edition="finals2000A.all",
         url="https://maia.usno.navy.mil/ser7/finals2000A.all",
         capability="rapid",
-        budget=8 * _MIB,
+        budget_bytes=8 * _MIB,
         maximum_lag_days=10,
         minimum_prediction_days=30,
-        approved_sha256=_REVIEWED[_A],
+        approved_sha256=(*_REVIEWED[_A], *approved.get(_A, [])),
     )
     sources[_B] = dict(
         provider="IERS",
         edition="20 C04 0h UTC",
         url="https://hpiers.obspm.fr/iers/eop/eopc04/eopc04.1962-now",
         capability="final",
-        budget=8 * _MIB,
+        budget_bytes=8 * _MIB,
         maximum_lag_days=42,
-        approved_sha256=_REVIEWED[_B],
+        approved_sha256=(*_REVIEWED[_B], *approved.get(_B, [])),
     )
     sources[_JPL] = dict(
         provider="JPL",
         edition="JTRF2020 2020-01-03 noon",
         url=_DISCOVERY["JTRF2020"][2] + "2020-01-03-noon_jtrf2020.snx.gz",
         capability="covariance",
-        budget=64 * _MIB,
+        budget_bytes=64 * _MIB,
         sha256=_COVARIANCE,
     )
-    return {key: dict(access="public", **value) for key, value in sources.items()}
+    policies = {}
+    for key, value in sources.items():
+        rolling = key in (_A, _B)
+        full = 5 if rolling else 4 if key == _JPL else 2
+        policies[key] = Resource(
+            project=PROJECT,
+            adapter="orientation-2" if rolling else "frames-2",
+            **value,
+            full=full,
+            controls={"control": "noon_orientation"} if rolling else {},
+            gates=((10, 5),) if key == _JPL else (),
+            reason="Catalogue or solution discovery only" if full == 2 else None,
+        )
+    return policies
 
 
 def _transfer(source, sample):
@@ -137,12 +152,12 @@ def _transfer(source, sample):
         raw = probes.sample(
             source["url"],
             project="thegeodesy",
-            max_bytes=min(source["budget"], 256 * 1024),
+            max_bytes=min(source["budget_bytes"], 256 * 1024),
             fixed=True,
         )
     else:
         raw = probes.snapshot(
-            source["url"], max_bytes=source["budget"], sha256=source.get("sha256")
+            source["url"], max_bytes=source["budget_bytes"], sha256=source.get("sha256")
         )
     if re.search(rb"""type\s*=\s*["']?password\b""", raw[: 256 * 1024], re.I):
         raise PermissionError("Login form returned")
@@ -235,40 +250,6 @@ def _orientation(key, source, raw, today):
     return metrics, fresh
 
 
-def _covariance(raw, order=2793):
-    """Check each cell of the pinned JPL lower covariance triangle once."""
-    # The fixed 3 January solution has 2,793 parameters. Track coverage
-    # with one bit per cell, allowing rows to arrive in any order.
-    coverage = [0] * order
-    active = False
-    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
-        for line in iter(lambda: stream.readline(513), b""):
-            if len(line) > 512 or stream.tell() > 160 * _MIB:
-                raise ValueError("Expanded SINEX exceeds budget")
-            if line.startswith(b"+SOLUTION/MATRIX_ESTIMATE L COVA"):
-                active = True
-            elif line.startswith(b"-SOLUTION/MATRIX_ESTIMATE"):
-                active = False
-            elif active and not line.startswith(b"*"):
-                row, start, *values = line.split()
-                i, j = int(row), int(start)
-                if not (
-                    1 <= len(values) <= 3
-                    and 1 <= j <= j + len(values) - 1 <= i <= order
-                ):
-                    raise ValueError("Invalid lower triangle indices")
-                mask = ((1 << len(values)) - 1) << (j - 1)
-                if coverage[i - 1] & mask:
-                    raise ValueError("Repeated covariance entry")
-                coverage[i - 1] |= mask
-                for token in values:
-                    if not math.isfinite(float(token.replace(b"D", b"E"))):
-                        raise ValueError("Invalid covariance")
-    if active or any(bits != (1 << row) - 1 for row, bits in enumerate(coverage, 1)):
-        raise ValueError("Incomplete JPL covariance")
-    return order * (order + 1) // 2
-
-
 def probe(key, mode):
     """Check one registered source without consulting an existing user cache."""
     source = inventory()[key]
@@ -316,12 +297,27 @@ def probe(key, mode):
                 raise ValueError("JPL solution changed")
             metrics["sha256"] = source["sha256"]
             levels["L3"] = "passed"
-            metrics["covariance_entries"] = _covariance(raw)
-            # Reading the covariance block alone does not validate a full solution.
-            levels["L4"] = "partial"
+            from thegeodesy.data.sinex import inspect_coordinates
+
+            try:
+                solution = inspect_coordinates(raw, order=2793, epoch="20:003:43200")
+            except (ValueError, OSError):
+                levels["L4"] = "failed"
+                return {**result, "status": "format"}
+            levels["L4"] = "passed"
+            metrics["covariance_entries"] = solution["entries"]
+            metrics["stations"] = solution["stations"]
+            # A published coordinate is an L4 reader control. The independent
+            # multi-epoch comparison is required separately at T9.
+            metrics["first_x_m"] = solution["first"][3]
+            if solution["first"] != ("7203", "A", 2, 4033947.22566523):
+                levels["L4"] = "failed"
+                return {**result, "status": "format"}
     else:
         observations, fresh = _orientation(key, source, raw, datetime.now(UTC).date())
-        metrics.update(observations, sha256=sha256(raw).hexdigest())
+        metrics.update(
+            observations, control="noon_orientation", sha256=sha256(raw).hexdigest()
+        )
         result["freshness"] = "fresh" if fresh else "stale"
         # A new rolling edition awaits separate approval, even if controls match.
         trusted = metrics["sha256"] in source["approved_sha256"]

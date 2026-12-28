@@ -9,7 +9,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unicodedata import normalize
 
-from ._retrieval import _pooch, _retrieve, _text, _validate_digest, _validate_url
+from ._retrieval import (
+    _bounded,
+    _pooch,
+    _retrieve,
+    _text,
+    _validate_digest,
+    _validate_url,
+)
 
 
 class TransferError(OSError):
@@ -163,10 +170,10 @@ class DatasetFile:
             return self._check(path)
         if self.url is None:
             raise ValueError(f"{self.id}: supply {self.filename} locally")
-        pooch = _pooch()
+        _pooch()
         if downloader is None:
-            downloader = pooch.HTTPDownloader(
-                progressbar=progress, chunk_size=1024 * 1024, timeout=60
+            downloader = _bounded(
+                self.size, exact=True, redirects=True, progress=progress
             )
         path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=path.parent) as staging:
