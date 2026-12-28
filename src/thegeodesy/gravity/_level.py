@@ -222,12 +222,65 @@ class LevelEllipsoid:
             return self.j2
         if n == 0:
             return -1.0
-        return float(
+        return float(self._scaled_zonal(n, self.e2))
+
+    def _scaled_zonal(self, n, ratio):
+        """Normal zonal with the eccentricity power replaced by ratio**(n-1)."""
+        return (
             (-1) ** (n + 1)
             * 3
-            * self.e2 ** (n - 1)
+            * ratio ** (n - 1)
             * ((1 - n) * self.e2 + 5 * n * self.j2)
             / ((2 * n + 1) * (2 * n + 3))
+        )
+
+    @property
+    def equatorial_gravity(self):
+        """Magnitude of normal gravity at the equator, in m/s²."""
+        a, b = float(self.a.magnitude), float(self.b.magnitude)
+        return (
+            self._gm / (a * b) * (1 - self.m - self.m * self._ratio / 6) * u.m / u.s**2
+        )
+
+    @property
+    def polar_gravity(self):
+        """Magnitude of normal gravity at either pole, in m/s²."""
+        return (
+            self._gm
+            / float(self.a.magnitude) ** 2
+            * (1 + self.m * self._ratio / 3)
+            * u.m
+            / u.s**2
+        )
+
+    @property
+    def gravity_flattening(self):
+        """Polar minus equatorial gravity, divided by equatorial gravity."""
+        return float(
+            self.polar_gravity.magnitude / self.equatorial_gravity.magnitude - 1
+        )
+
+    @property
+    def somigliana_constant(self):
+        """Dimensionless b times polar gravity over a times equatorial gravity, less one."""
+        return (1 - self.surface.flattening) * (1 + self.gravity_flattening) - 1
+
+    @property
+    def mean_gravity(self):
+        r"""Area mean from the flux of normal gravity over the ellipsoid.
+
+        The inward flux is :math:`4\pi GM(1-2m/3)`. Divide by the
+        oblate surface area, using the analytic limit at zero eccentricity.
+        """
+        e = np.sqrt(self.e2)
+        area_factor = 1 + (1 - self.e2) * (np.arctanh(e) / e if e else 1)
+        return (
+            2
+            * self._gm
+            * (1 - 2 * self.m / 3)
+            / (float(self.a.magnitude) ** 2 * area_factor)
+            * u.m
+            / u.s**2
         )
 
 
