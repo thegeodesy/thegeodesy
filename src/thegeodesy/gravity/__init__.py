@@ -1,5 +1,6 @@
-"""Normal gravity fields and their physical reference surfaces."""
+"""Normal gravity and exterior harmonic fields."""
 
+from ._harmonics import HarmonicField, harmonic_field, radial_factors
 from ._height import normal_gravity, vertical_gradient
 from ._level import GRS80, GSK2011, PZ90, WGS84, LevelEllipsoid
 from ._normal import (
@@ -15,11 +16,14 @@ __all__ = [
     "GSK2011",
     "PZ90",
     "WGS84",
+    "HarmonicField",
     "LevelEllipsoid",
     "NormalField",
     "clairaut_gravity",
+    "harmonic_field",
     "normal_field",
     "normal_gravity",
+    "radial_factors",
     "surface_gravity",
     "vertical_gradient",
     "zonal_potential",
