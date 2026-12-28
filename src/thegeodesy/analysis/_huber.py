@@ -9,6 +9,7 @@ import numpy as np
 from ._diagnostics import diagnose_linear
 from ._implicit import ConvergenceError
 from ._linear import _EPS, _array, _cholesky, _inputs, _whiten, adjust_linear
+from ._sensitivity import _sensitivity
 
 
 def _valid_label(g):
@@ -139,6 +140,96 @@ class HuberAdjustment:
     objective: float
     iterations: int
     _problem: _Problem = field(repr=False)
+
+    def sensitivity(self):
+        """Propagate observation errors through the local Huber solution.
+
+        Returns
+        -------
+        HuberSensitivity
+            Observation gain, propagated covariance and access to design
+            derivatives, holding scales, grouping and source effects fixed.
+
+        Raises
+        ------
+        ValueError
+            At a Huber cutoff within numerical or iteration tolerance.
+        RankError
+            When the local curvature loses rank, for example on a flat
+            interval of minima.
+
+        Notes
+        -----
+        Differentiate the score including its changing weights. For a
+        whitened block residual u with norm d and cutoff c the derivative
+        is I below c and (c/d)(I - uuᵀ/d²) above c. Hence a clipped
+        singleton has zero local slope. The Gaussian source penalty
+        retains unit curvature. For the resulting gain G report GCGᵀ.
+
+        Examples
+        --------
+        >>> from thegeodesy.analysis import adjust_huber
+        >>> fit = adjust_huber([[1]]*5, [0, 0, 0, 0, 4], [1]*5, cutoff=1)
+        >>> fit.sensitivity().gain.round(6).tolist()
+        [[0.25, 0.25, 0.25, 0.25, 0.0]]
+        """
+        return _sensitivity(self)
+
+    def refit(self, samples):
+        """Repeat the complete fit for simulated sets of observations.
+
+        Parameters
+        ----------
+        samples : array_like of shape (r, n)
+            One realisation per row in original units and observation
+            order. Supply complete values including fitted signal, any
+            simulated shared effects, noise and injected faults.
+
+        Returns
+        -------
+        ndarray of shape (r, p)
+            Parameter samples in parameter units. Each row uses the
+            original design, covariance, group labels, cutoffs and
+            solver settings, with its own iterated weights.
+
+        Raises
+        ------
+        TypeError, ValueError
+            For invalid or nonfinite samples.
+        ConvergenceError
+            If any fit fails. Failed samples are never silently omitted.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from thegeodesy.analysis import adjust_huber
+        >>> fit = adjust_huber([[1]]*5, [0]*5, [1]*5, cutoff=1)
+        >>> draws = np.random.default_rng(42).normal(size=(50, 5))
+        >>> fit.refit(draws).shape
+        (50, 1)
+        """
+        p = self._problem
+        values = _array(samples, "samples", (2,))
+        if values.shape[1] != len(p.index):
+            raise ValueError("Expected one column per observation")
+        groups = [self.groups[i] for i in p.index]
+        return np.stack(
+            [
+                adjust_huber(
+                    p.design,
+                    row,
+                    p.covariance,
+                    groups=groups,
+                    cutoff=p.cutoff,
+                    shared=p.shared if p.shared.shape[1] else None,
+                    column_scales=p.column_scales,
+                    max_iterations=p.max_iterations,
+                    rtol=p.rtol,
+                    rcond=p.rcond,
+                ).parameters
+                for row in values
+            ]
+        )
 
     def diagnostics(self, patterns=None, *, targets=None, alpha=0.05, power=0.8):
         """Test shifts against the original quadratic reference fit.
