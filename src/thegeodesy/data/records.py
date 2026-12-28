@@ -28,6 +28,7 @@ from thegeodesy.metrology import (
     u,
 )
 from thegeodesy.referencing import Epoch, epoch_record, restore_epoch
+from thegeodesy.referencing.heights import Height, HeightOffset, VerticalReference
 from thegeodesy.referencing.stations import (
     HeightAboveMark,
     LocalTie,
@@ -57,6 +58,9 @@ _CLASSES = {
         StationHistory,
         LocalTie,
         HeightAboveMark,
+        Height,
+        HeightOffset,
+        VerticalReference,
     )
 }
 _DTYPES = {
@@ -261,10 +265,10 @@ def scientific_record(value):
     ----------
     value
         A Quantity, Epoch, Position, Ellipsoid, site, endpoint pair, line,
-        cell, station segment or history, tie, local height, ObservationVector
-        LocatedObservations, DatasetFile or DatasetManifest. Combine these
-        in lists, tuples or text-keyed
-        mappings with finite JSON scalars. Mapping order has no meaning.
+        cell, station segment or history, tie, local height, ObservationVector,
+        LocatedObservations, Height, HeightOffset, VerticalReference,
+        DatasetFile or DatasetManifest. Combine these in lists, tuples or
+        text-keyed mappings with finite JSON scalars. Mapping order has no meaning.
         Use explicit IDs for observation order. Use the shared registry's
         geodetic units and their products. Unsupported units raise ValueError.
 
