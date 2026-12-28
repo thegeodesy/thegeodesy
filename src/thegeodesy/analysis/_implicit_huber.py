@@ -70,7 +70,8 @@ class HuberImplicitAdjustment:
 
 def _group_modes(covariance, shared, index):
     """Represent the total correction as Lz, with independent unit modes."""
-    noise, effects = _noise(covariance, shared, index)
+    with np.errstate(over="raise", invalid="raise"):
+        noise, effects = _noise(covariance, shared, index, allow_singular=True)
     n = len(index)
     factor = np.zeros((n, n))
     labels = []
@@ -194,6 +195,9 @@ def adjust_implicit_huber(
     shared : array_like of shape (n, k), optional
         Signed responses F to Gaussian unit sources already in C. Require
         C - FFᵀ positive semidefinite and block diagonal by group.
+        An observation has no independent error if its entire remaining
+        row and column vanish to roundoff. Allow 16 times k times float64
+        machine epsilon times the sum of absolute source products per entry.
     max_iterations : int, default 200
         Maximum number of linearisations including the final check.
     rtol : float, default 1e-10

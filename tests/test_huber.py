@@ -111,6 +111,14 @@ def test_preserve_independence_and_rank():
         adjust_huber(np.ones((4, 2)), y, np.ones(4))
 
 
+def test_small_cross_group_covariance_after_removing_sources():
+    # The two independent source columns contribute no covariance between
+    # rows. The remaining errors have a correlation of approximately 0.6.
+    c = [[1 + 1e-14, 6e-15], [6e-15, 1 + 1e-14]]
+    with pytest.raises(ValueError, match="Cross-group"):
+        adjust_huber([[1], [1]], [0, 0], c, shared=np.eye(2))
+
+
 def test_sensitivity_of_grouped_fit_with_shared_error():
     a, y, c, f = shared_case()
     options = dict(shared=f, groups=list("aabc"), cutoff=1, rtol=1e-12)
