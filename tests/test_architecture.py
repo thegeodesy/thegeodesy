@@ -60,3 +60,18 @@ for name in ("thegeodesy.gravity", "thegeodesy.earth", "pygeoid", "gmeterpy"):
         ],
         check=True,
     )
+
+
+def test_earth_import_has_no_consumer_dependencies():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import thegeodesy.earth
+assert not {"pygeoid","gmeterpy"}.intersection(sys.modules)
+""",
+        ],
+        check=True,
+    )
