@@ -138,28 +138,47 @@ class _FixedEndpoint(HTTPRedirectHandler):
 
 
 def _transfer(source, sample):
+    if sample:
+        raw = _probe_prefix(source)
+    else:
+        import pooch
+
+        from thegeodesy.data import fetch_snapshot
+
+        # Keep Pooch's temporary paths and first-download hash advice out
+        # of the scheduled report. Approval is independent of this run.
+        logger = pooch.get_logger()
+        disabled = logger.disabled
+        try:
+            logger.disabled = True
+            raw = fetch_snapshot(
+                source["url"], max_bytes=source["budget"], sha256=source.get("sha256")
+            )
+        finally:
+            logger.disabled = disabled
+    if re.search(rb"""type\s*=\s*["']?password\b""", raw[: 256 * 1024], re.I):
+        raise PermissionError("Login form returned")
+    return raw
+
+
+def _probe_prefix(source):
     limit = source["budget"]
     headers = {
         "Accept-Encoding": "identity",
         "User-Agent": "thegeodesy source monitor/1.0 (+https://github.com/thegeodesy/thegeodesy)",
     }
-    if sample:
-        limit = min(limit, 256 * 1024)
-        headers["Range"] = f"bytes=0-{limit - 1}"
+    limit = min(limit, 256 * 1024)
+    headers["Range"] = f"bytes=0-{limit - 1}"
     request = Request(source["url"], headers=headers)
     try:
         with build_opener(_FixedEndpoint()).open(request, timeout=20) as response:
             if response.status == 206:
-                if not sample or not response.headers.get(
-                    "Content-Range", ""
-                ).startswith("bytes 0-"):
+                if not response.headers.get("Content-Range", "").startswith("bytes 0-"):
                     raise ValueError("Unexpected partial response")
             elif response.status != 200:
                 raise ValueError("Unexpected response status")
             length = response.headers.get("Content-Length")
-            if not sample and length and int(length) > limit:
-                raise ValueError("Transfer exceeds budget")
-            raw = response.read(limit if sample else limit + 1)
+            raw = response.read(limit)
             if (
                 not raw
                 or len(raw) > limit
@@ -168,8 +187,6 @@ def _transfer(source, sample):
                 raise ValueError("Unexpected transfer size")
     except IncompleteRead:
         raise OSError("Interrupted transfer") from None
-    if re.search(rb"""type\s*=\s*["']?password\b""", raw[: 256 * 1024], re.I):
-        raise PermissionError("Login form returned")
     return raw
 
 
@@ -297,7 +314,7 @@ def probe(key, mode):
     """Check one registered source without consulting an existing user cache."""
     source = inventory()[key]
     full = mode in {"monthly", "candidate"}
-    sample = key in _DISCOVERY or (key == _JPL and not full)
+    sample = (key in _DISCOVERY and key != "ILRS") or (key == _JPL and not full)
     raw = _transfer(source, sample)
     levels = {"L1": "passed", "L2": "passed"}
     metrics = {"bytes": len(raw)}

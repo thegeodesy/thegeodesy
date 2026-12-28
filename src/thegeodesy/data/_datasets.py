@@ -8,16 +8,8 @@ from hashlib import file_digest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unicodedata import normalize
-from urllib.parse import urlsplit
 
-
-def _text(value):
-    return (
-        isinstance(value, str)
-        and bool(value)
-        and value.strip() == value
-        and value.isprintable()
-    )
+from ._retrieval import _pooch, _retrieve, _text, _validate_digest, _validate_url
 
 
 def _relative(name):
@@ -89,24 +81,9 @@ class DatasetFile:
         _relative(self.filename)
         if type(self.size) is not int or self.size < 0:
             raise ValueError("Expected a nonnegative byte count")
-        if not isinstance(self.sha256, str) or not re.fullmatch(
-            "[a-f0-9]{64}", self.sha256
-        ):
-            raise ValueError("Expected a SHA-256 digest")
+        _validate_digest(self.sha256)
         if self.url is not None:
-            if not _text(self.url):
-                raise ValueError("Expected a public HTTPS source")
-            parts = urlsplit(self.url)
-            if (
-                parts.scheme != "https"
-                or not parts.hostname
-                or parts.username is not None
-                or parts.password is not None
-                or parts.port == 0
-                or parts.fragment
-                or any(c.isspace() for c in self.url)
-            ):
-                raise ValueError("Expected a public HTTPS source without credentials")
+            _validate_url(self.url)
 
     def _path(self, root):
         path = Path(root).resolve()
@@ -167,28 +144,13 @@ class DatasetFile:
             return self._check(path)
         if self.url is None:
             raise ValueError(f"{self.id}: supply {self.filename} locally")
-        try:
-            import pooch
-        except ImportError as exc:
-            raise ImportError(
-                f"{self.id}: install thegeodesy[fetch] for downloads"
-            ) from exc
-
+        _pooch()
         path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=path.parent) as staging:
             try:
-                pooch.retrieve(
-                    url=self.url,
-                    known_hash="sha256:" + self.sha256,
-                    path=staging,
-                    fname="payload",
-                    downloader=downloader,
-                )
+                payload = _retrieve(self.url, staging, self.sha256, downloader)
             except Exception as exc:
                 raise OSError(f"{self.id}: transfer or verification failed") from exc
-            payload = Path(staging) / "payload"
-            if payload.is_symlink():
-                raise ValueError(f"{self.id}: expected downloaded bytes")
             self._check(payload)
             try:
                 os.link(payload, self._path(root))

@@ -122,16 +122,37 @@ def test_transfer_limits():
         (200, b"huge", "100000000", ValueError),
         (200, b"", None, ValueError),
     ]:
-        response = io.BytesIO(content)
-        response.status = status
-        response.headers = {"Content-Length": length}
-        opener = Mock()
-        opener.open.return_value = response
+        import requests
+
+        response = requests.Response()
+        response.status_code = status
+        response.raw = io.BytesIO(content)
+        if length:
+            response.headers["Content-Length"] = length
         with (
-            patch.object(providers, "build_opener", return_value=opener),
+            patch("requests.adapters.HTTPAdapter.send", return_value=response),
+            patch.object(
+                providers,
+                "build_opener",
+                side_effect=AssertionError("Unexpected prefix check"),
+            ),
             pytest.raises(exception),
         ):
             providers._transfer(source, False)
+
+
+def test_complete_transfers_use_shared_snapshots():
+    from unittest.mock import call
+
+    inventory = providers.inventory()
+    with patch("thegeodesy.data.fetch_snapshot", return_value=b"sample") as fetch:
+        for key in ("finals2000A", "20-C04", "JTRF2020-SINEX", "ILRS"):
+            source = inventory[key]
+            providers._transfer(source, False)
+            assert fetch.call_args == call(
+                source["url"], max_bytes=source["budget"], sha256=source.get("sha256")
+            )
+        assert fetch.call_count == 4
 
 
 def test_rolling_edition_requires_explicit_review():
