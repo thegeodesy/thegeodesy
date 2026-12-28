@@ -12,6 +12,10 @@ from unicodedata import normalize
 from ._retrieval import _pooch, _retrieve, _text, _validate_digest, _validate_url
 
 
+class TransferError(OSError):
+    """A download or its digest verification failed during staging."""
+
+
 def _relative(name):
     if not _text(name):
         raise ValueError("Expected a relative input name")
@@ -113,7 +117,17 @@ class DatasetFile:
         """
         return self._check(self._path(root))
 
-    def fetch(self, root, *, downloader=None):
+    def verify_path(self, path):
+        """Check an explicitly supplied local file independently of its name.
+
+        Resolve links to existing files, then return the verified absolute
+        target path. Missing files raise FileNotFoundError. A size or SHA-256
+        mismatch raises ValueError. Use verify(root) for managed cache paths,
+        where symbolic links are prohibited.
+        """
+        return self._check(Path(path).resolve(strict=True))
+
+    def fetch(self, root, *, downloader=None, progress=False):
         """Fetch a missing input explicitly and return its verified local Path.
 
         Parameters
@@ -123,7 +137,10 @@ class DatasetFile:
             A mismatched existing file is never replaced.
         downloader : callable, optional
             Pooch transport accepting URL, output path and Pooch instance.
-            By default use Pooch's HTTPS downloader.
+            By default use the shared HTTPS downloader.
+        progress : bool, optional
+            Show transfer progress with the default downloader. Requires
+            tqdm. A custom downloader controls its own progress display.
 
         Returns
         -------
@@ -135,22 +152,37 @@ class DatasetFile:
         ------
         ImportError
             If a download is required and the fetch extra is absent.
+        TransferError
+            Download or staged digest verification failed. Interrupted
+            transfers are discarded. The original cause is retained.
         ValueError, OSError
-            For local-only entries, failed integrity checks or transfer
-            and filesystem errors. An interrupted transfer is discarded.
+            Local-only entries, file mismatches and filesystem errors.
         """
         path = self._path(root)
         if path.exists():
             return self._check(path)
         if self.url is None:
             raise ValueError(f"{self.id}: supply {self.filename} locally")
-        _pooch()
+        pooch = _pooch()
+        if downloader is None:
+            downloader = pooch.HTTPDownloader(
+                progressbar=progress, chunk_size=1024 * 1024, timeout=60
+            )
         path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=path.parent) as staging:
+            # Fail before transferring large archives on incompatible volumes.
+            probe = Path(staging) / "probe"
+            probe.touch()
+            try:
+                os.link(probe, Path(staging) / "link")
+            except OSError as exc:
+                raise OSError("Select a writable cache supporting hard links") from exc
             try:
                 payload = _retrieve(self.url, staging, self.sha256, downloader)
             except Exception as exc:
-                raise OSError(f"{self.id}: transfer or verification failed") from exc
+                raise TransferError(
+                    f"{self.id}: transfer or verification failed"
+                ) from exc
             self._check(payload)
             try:
                 os.link(payload, self._path(root))

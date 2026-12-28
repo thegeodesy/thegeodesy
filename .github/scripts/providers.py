@@ -7,10 +7,10 @@ import re
 import zlib
 from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
-from http.client import IncompleteRead
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from thegeodesy.data import probes
 
 PROJECT = "thegeodesy"
 
@@ -132,61 +132,20 @@ def inventory():
     return {key: dict(access="public", **value) for key, value in sources.items()}
 
 
-class _FixedEndpoint(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        raise PermissionError("Provider endpoint changed")
-
-
 def _transfer(source, sample):
     if sample:
-        raw = _probe_prefix(source)
+        raw = probes.sample(
+            source["url"],
+            project="thegeodesy",
+            max_bytes=min(source["budget"], 256 * 1024),
+            fixed=True,
+        )
     else:
-        import pooch
-
-        from thegeodesy.data import fetch_snapshot
-
-        # Keep Pooch's temporary paths and first-download hash advice out
-        # of the scheduled report. Approval is independent of this run.
-        logger = pooch.get_logger()
-        disabled = logger.disabled
-        try:
-            logger.disabled = True
-            raw = fetch_snapshot(
-                source["url"], max_bytes=source["budget"], sha256=source.get("sha256")
-            )
-        finally:
-            logger.disabled = disabled
+        raw = probes.snapshot(
+            source["url"], max_bytes=source["budget"], sha256=source.get("sha256")
+        )
     if re.search(rb"""type\s*=\s*["']?password\b""", raw[: 256 * 1024], re.I):
         raise PermissionError("Login form returned")
-    return raw
-
-
-def _probe_prefix(source):
-    limit = source["budget"]
-    headers = {
-        "Accept-Encoding": "identity",
-        "User-Agent": "thegeodesy source monitor/1.0 (+https://github.com/thegeodesy/thegeodesy)",
-    }
-    limit = min(limit, 256 * 1024)
-    headers["Range"] = f"bytes=0-{limit - 1}"
-    request = Request(source["url"], headers=headers)
-    try:
-        with build_opener(_FixedEndpoint()).open(request, timeout=20) as response:
-            if response.status == 206:
-                if not response.headers.get("Content-Range", "").startswith("bytes 0-"):
-                    raise ValueError("Unexpected partial response")
-            elif response.status != 200:
-                raise ValueError("Unexpected response status")
-            length = response.headers.get("Content-Length")
-            raw = response.read(limit)
-            if (
-                not raw
-                or len(raw) > limit
-                or (length and len(raw) != min(int(length), limit))
-            ):
-                raise ValueError("Unexpected transfer size")
-    except IncompleteRead:
-        raise OSError("Interrupted transfer") from None
     return raw
 
 

@@ -1,6 +1,5 @@
 """Exercise scheduling, escalation, redaction and recovery without a network."""
 
-import importlib.util
 import json
 import sys
 import unittest
@@ -11,17 +10,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
+from thegeodesy.data import heartbeat
+from thegeodesy.data import monitoring as monitor
 
-def load(name):
-    path = Path(__file__).resolve().parents[1] / (name + ".py")
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-monitor = load("monitor")
-heartbeat = load("heartbeat")
 SOURCE = dict(provider="archive", edition="2026", access="public")
 GOOD = {"levels": {"L1": "passed", "L2": "passed"}}
 
@@ -167,10 +158,7 @@ class MonitorTests(unittest.TestCase):
             inventory=lambda: {"first": SOURCE, "second": SOURCE},
             probe=Mock(side_effect=[ValueError("private"), GOOD]),
         )
-        with (
-            TemporaryDirectory() as folder,
-            patch.dict(sys.modules, providers=providers),
-        ):
+        with TemporaryDirectory() as folder:
             path = Path(folder) / "report.json"
             with (
                 patch.object(sys, "argv", ["monitor", "daily", "--output", str(path)]),
@@ -180,8 +168,62 @@ class MonitorTests(unittest.TestCase):
                 patch("builtins.print"),
                 self.assertRaises(SystemExit),
             ):
-                monitor.main()
+                monitor.run(providers, folder)
             self.assertNotIn("private", path.read_text())
-            rows = json.loads(path.read_text())["resources"]
+            report = json.loads(path.read_text())
+            self.assertEqual(report["foundation"], monitor.version("thegeodesy"))
+            rows = report["resources"]
             self.assertEqual(rows["first"]["status"], "content")
             self.assertEqual(rows["second"]["status"], "healthy")
+
+
+def test_installed_entry_points(monkeypatch):
+    """Both scripts delegate to the installed foundation in this checkout."""
+    import runpy
+    import sys
+    from unittest.mock import Mock
+
+    from thegeodesy.data import heartbeat, monitoring
+
+    scripts = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(scripts))
+    runner = Mock()
+    watchdog = Mock()
+    monkeypatch.setattr(monitoring, "run", runner)
+    monkeypatch.setattr(heartbeat, "main", watchdog)
+
+    runpy.run_path(str(scripts / "monitor.py"), run_name="__main__")
+    runner.assert_called_once_with(
+        sys.modules["providers"], scripts.parent / "workflows"
+    )
+    runpy.run_path(str(scripts / "heartbeat.py"), run_name="__main__")
+    watchdog.assert_called_once_with()
+
+
+def test_scheduled_history_is_scoped_to_its_project(tmp_path, monkeypatch):
+    providers = SimpleNamespace(
+        PROJECT="fixture",
+        inventory=lambda: {"station": SOURCE},
+        probe=Mock(return_value=GOOD),
+    )
+    report = tmp_path / "report.json"
+    prior = tmp_path / "prior.json"
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["monitor", "daily", "--output", str(report), "--previous", str(prior)],
+    )
+    monitor.run(providers, tmp_path)
+    first = json.loads(report.read_text())
+    for change, expected in [
+        ({}, 2),
+        ({"project": "another"}, 1),
+        ({"mode": "weekly"}, 1),
+        ({"schema": 2}, 1),
+        ({"trigger": "manual"}, 1),
+    ]:
+        prior.write_text(json.dumps(first | change))
+        monitor.run(providers, tmp_path)
+        row = json.loads(report.read_text())["resources"]["station"]
+        assert len(row["history"]) == expected

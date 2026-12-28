@@ -131,9 +131,8 @@ def test_transfer_limits():
             response.headers["Content-Length"] = length
         with (
             patch("requests.adapters.HTTPAdapter.send", return_value=response),
-            patch.object(
-                providers,
-                "build_opener",
+            patch(
+                "thegeodesy.data.probes.build_opener",
                 side_effect=AssertionError("Unexpected prefix check"),
             ),
             pytest.raises(exception),
@@ -145,7 +144,9 @@ def test_complete_transfers_use_shared_snapshots():
     from unittest.mock import call
 
     inventory = providers.inventory()
-    with patch("thegeodesy.data.fetch_snapshot", return_value=b"sample") as fetch:
+    with patch(
+        "thegeodesy.data.probes.fetch_snapshot", return_value=b"sample"
+    ) as fetch:
         for key in ("finals2000A", "20-C04", "JTRF2020-SINEX", "ILRS"):
             source = inventory[key]
             providers._transfer(source, False)
@@ -184,7 +185,7 @@ def test_bounded_discovery_and_unknown_selection():
     reply.headers = {"Content-Range": "bytes 0-262143/300000"}
     opener = Mock()
     opener.open.return_value = reply
-    with patch.object(providers, "build_opener", return_value=opener):
+    with patch("thegeodesy.data.probes.build_opener", return_value=opener):
         with pytest.raises(KeyError):
             providers.probe("unknown", "daily")
         opener.open.assert_not_called()
