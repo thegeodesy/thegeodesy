@@ -9,8 +9,15 @@ from ._support import (
     geodetic_cells,
     paired_sites,
 )
+from ._surface import (
+    AuxiliaryLatitudes,
+    auxiliary_latitudes,
+    meridian_arc,
+    parallel_arc,
+)
 
 __all__ = [
+    "AuxiliaryLatitudes",
     "CurvatureRadii",
     "DirectedEndpoints",
     "Ellipsoid",
@@ -20,6 +27,9 @@ __all__ = [
     "Position",
     "Site",
     "Spherical",
+    "auxiliary_latitudes",
     "geodetic_cells",
+    "meridian_arc",
     "paired_sites",
+    "parallel_arc",
 ]
