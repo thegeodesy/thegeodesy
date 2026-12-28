@@ -11,6 +11,7 @@ from ._normal import (
     zonal_potential,
 )
 from ._observations import GravityObservables, harmonic_observables
+from ._simple import RadialGravity, centrifugal, monopole, radial_gravity
 from ._tensor import harmonic_tensor, spherical_frame
 
 __all__ = [
@@ -22,13 +23,17 @@ __all__ = [
     "HarmonicField",
     "LevelEllipsoid",
     "NormalField",
+    "RadialGravity",
+    "centrifugal",
     "clairaut_gravity",
     "harmonic_field",
     "harmonic_observables",
     "harmonic_tensor",
+    "monopole",
     "normal_field",
     "normal_gravity",
     "radial_factors",
+    "radial_gravity",
     "spherical_frame",
     "surface_gravity",
     "vertical_gradient",
