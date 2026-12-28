@@ -3,6 +3,7 @@
 from ._diagnostics import FaultDiagnostics, diagnose_linear
 from ._huber import HuberAdjustment, adjust_huber
 from ._implicit import ConvergenceError, ImplicitAdjustment, adjust_implicit
+from ._implicit_huber import HuberImplicitAdjustment, adjust_implicit_huber
 from ._linear import LinearAdjustment, RankError, adjust_linear
 from ._operators import ObservationOperator, ObservationRow
 from ._propagation import covariance_factor, cross_covariance, propagate_responses
@@ -12,6 +13,7 @@ __all__ = [
     "ConvergenceError",
     "FaultDiagnostics",
     "HuberAdjustment",
+    "HuberImplicitAdjustment",
     "HuberSensitivity",
     "ImplicitAdjustment",
     "LinearAdjustment",
@@ -20,6 +22,7 @@ __all__ = [
     "RankError",
     "adjust_huber",
     "adjust_implicit",
+    "adjust_implicit_huber",
     "adjust_linear",
     "covariance_factor",
     "cross_covariance",
