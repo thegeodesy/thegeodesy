@@ -28,8 +28,6 @@ jobs:
     timeout-minutes: 180
     permissions:
       contents: read
-      actions: read
-    environment: source-review
     outputs:
       manifest: ${{ steps.bind.outputs.manifest }}
     steps:
@@ -52,15 +50,8 @@ jobs:
           wheel=(dist/*.whl)
           uv pip install "./${wheel[0]}[fetch]"
       - run: python .github/scripts/monitor.py inventory --manifest source-inventory.json
-      - name: Require recent complete scheduled evidence
-        run: python .github/scripts/heartbeat.py --release
-        env:
-          GH_TOKEN: ${{ github.token }}
       - name: Qualify every source with the installed candidate
         run: python .github/scripts/monitor.py candidate --distributions dist
-        env:
-          SOURCE_RECEIPTS: ${{ vars.SOURCE_RECEIPTS }}
-          SOURCE_REVIEWS: ${{ vars.SOURCE_REVIEWS }}
       - id: bind
         run: |
           sha256sum -c candidate.sha256
@@ -72,7 +63,7 @@ jobs:
           path: |
             candidate.sha256
             report.json
-            status.json
+            source-inventory.json
           if-no-files-found: error
 
   publish:

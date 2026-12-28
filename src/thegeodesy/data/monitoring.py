@@ -13,7 +13,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from urllib.error import HTTPError
 
-from ._evidence import binding, check_report, environment, manual_review, read_json
+from ._evidence import binding, environment, manual_review, read_json
 from ._resources import LEVELS, MODES, TOKEN, Resource, contract, inventory_id, missing
 
 FAILURES = {"unavailable", "access", "content", "format", "stale", "unknown", "failed"}
@@ -180,13 +180,11 @@ class ChildFailure(Exception):
     """The isolated process could not qualify the requested archive."""
 
 
-def observe(key, item, mode, probe, previous):
-    """Record one observation and resolve incidents only with matching evidence."""
+def observe(key, item, mode, probe):
+    """Measure one resource against the requirements for this run."""
     start = time.monotonic()
     stamp = now()
     identity = contract(item)
-    if previous.get("identity") != identity:
-        previous = {}
     if item["access"] == "manual":
         result = dict(
             status="manual", attempts=0, levels=dict.fromkeys(LEVELS, "untested")
@@ -208,47 +206,6 @@ def observe(key, item, mode, probe, previous):
     if item["access"] == "public" and result["status"] not in FAILURES:
         if gaps or result["status"] == "manual":
             result["status"] = "unknown"
-    status = result["status"]
-    success = previous.get("last_success", {}).copy()
-    for level, outcome in levels.items():
-        if outcome == "passed" and level not in gaps:
-            success[level] = stamp
-    count = (
-        previous.get("consecutive", 0) + 1 if previous.get("status") == status else 1
-    )
-    incidents = previous.get("incident_levels", {}).copy()
-    opened = []
-    recovered = []
-    for failure, required in list(incidents.items()):
-        if status == failure:
-            continue
-        if all(
-            (
-                result.get("freshness") == "fresh"
-                if k == "freshness"
-                else levels[k] == "passed"
-            )
-            and k not in gaps
-            for k in required
-        ):
-            recovered.append(failure)
-            del incidents[failure]
-    if status in FAILURES and count >= (2 if status == "unavailable" else 1):
-        affected = [k for k, v in levels.items() if v == "failed"]
-        if not affected:
-            affected = {
-                "access": ["L2"],
-                "unavailable": ["L1"],
-                "stale": ["freshness"],
-                "format": ["L4"] if "L4" in item["required"][mode] else ["L2"],
-                "content": ["L3"] if "L3" in item["required"][mode] else ["L2"],
-            }.get(status, gaps or list(item["required"][mode]))
-        if status not in incidents:
-            opened.append(status)
-        incidents[status] = sorted(set(incidents.get(status, [])) | set(affected))
-    event = "opened" if opened else "recovered" if recovered else None
-    history = previous.get("history", [])[-34:]
-    history.append(dict(at=stamp, status=status, event=event))
     attempts = result["attempts"]
     return dict(
         result,
@@ -258,20 +215,12 @@ def observe(key, item, mode, probe, previous):
         required=list(item["required"][mode]),
         missing=gaps,
         reserved_bytes=attempts * item["budget_bytes"],
-        incidents=sorted(incidents),
-        incident_levels=incidents,
-        opened=opened,
-        recovered=recovered,
         provider=item["provider"],
         edition=item["edition"],
         access=item["access"],
         reason=item["reason"],
         last_attempt=stamp,
-        last_success=success,
         seconds=round(time.monotonic() - start, 3),
-        consecutive=count,
-        event=event,
-        history=history,
     )
 
 
@@ -289,7 +238,7 @@ def run(providers, workflows):
     Notes
     -----
     Parses command-line arguments. Writes sanitised JSON before raising
-    SystemExit for failed observations or unresolved incidents.
+    SystemExit for failed observations.
     """
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -297,11 +246,12 @@ def run(providers, workflows):
     inventory = providers.inventory()
     validate(inventory)
     parser.add_argument("--entry", choices=["all", *inventory], default="all")
-    parser.add_argument("--previous", type=Path)
     parser.add_argument("--distributions", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--output", type=Path, default=Path("report.json"))
     args = parser.parse_args()
+    if args.distributions and args.mode != "candidate":
+        raise ValueError("Distribution qualification requires candidate mode")
     if args.mode == "inventory":
         for name in ("data-sources", "data-integrity"):
             path = Path(workflows) / (name + ".yml")
@@ -317,22 +267,10 @@ def run(providers, workflows):
             )
         print(*inventory, sep="\n")
         return
-    previous = {}
-    gap = None
-    if os.getenv("GITHUB_EVENT_NAME") == "schedule":
-        if args.entry != "all" or not args.previous:
-            raise ValueError("Scheduled checks require complete history")
-        prior = read_json(args.previous.read_text())
-        if prior == {"history_unavailable": True}:
-            gap = os.environ["GITHUB_RUN_ID"]
-        elif prior != {"bootstrap": True}:
-            check_report(prior, providers.PROJECT, args.mode, inventory, previous=True)
-            if prior["run"] == os.getenv("GITHUB_RUN_ID"):
-                raise ValueError("Cannot replay this run")
-            previous = prior["resources"]
-            gap = prior["history_gap"]
-            if gap and os.getenv("SOURCE_HISTORY_ACK") == args.mode + "-" + gap:
-                gap = None
+    if (
+        args.distributions or os.getenv("GITHUB_EVENT_NAME") == "schedule"
+    ) and args.entry != "all":
+        raise ValueError("Full coverage required")
     try:
         installed = version(providers.PROJECT)
     except PackageNotFoundError:
@@ -341,8 +279,7 @@ def run(providers, workflows):
         project=providers.PROJECT,
         installed=installed,
         foundation=version("thegeodesy"),
-        schema=2,
-        history_gap=gap,
+        schema=3,
         inventory=inventory_id(inventory),
         attempt=os.getenv("GITHUB_RUN_ATTEMPT", "1"),
         mode=args.mode,
@@ -358,24 +295,19 @@ def run(providers, workflows):
         report["dependencies"] = environment()
         report["scope"] = "diagnostic"
         if args.distributions:
-            if args.entry != "all" or installed == "uninstalled":
+            if installed == "uninstalled":
                 raise ValueError("Candidate requires full installed coverage")
             report["artifacts"] = binding(args.distributions, providers.PROJECT)
             report["scope"] = "release"
             receipts = read_json(os.getenv("SOURCE_RECEIPTS") or "{}")
             reviews = read_json(os.getenv("SOURCE_REVIEWS") or "{}")
-    failed = bool(gap)
-    if gap:
-        print("::error::Missing scheduled history. Review gap", args.mode, gap)
+    failed = False
     for key, item in inventory.items():
         if args.entry not in ("all", key):
             continue
-        row = observe(key, item, args.mode, providers.probe, previous.get(key, {}))
+        row = observe(key, item, args.mode, providers.probe)
         report["resources"][key] = row
-        print(key, row["status"], row["event"] or "-", row["levels"], flush=True)
-        if row["event"] and os.getenv("GITHUB_ACTIONS") == "true":
-            severity = "warning" if row["event"] == "opened" else "notice"
-            print(f"::{severity}::{key} {row['event']} ({row['status']})")
+        print(key, row["status"], row["levels"], flush=True)
         if item["access"] == "manual":
             if args.mode == "candidate":
                 record = reviews.get(key)
@@ -385,7 +317,7 @@ def run(providers, workflows):
                     failed = True
         elif (
             row["status"] not in ("healthy", "degraded")
-            or row["incidents"]
+            or (args.mode == "candidate" and row["status"] != "healthy")
             or row["missing"]
         ):
             failed = True
@@ -399,7 +331,7 @@ def run(providers, workflows):
                 "Installed", providers.PROJECT, installed, "·", args.mode, file=output
             )
             print(
-                "| Resource | Status | L1 | L2 | L3 | L4 | L5 | Freshness | Event |",
+                "| Resource | Status | L1 | L2 | L3 | L4 | L5 | Freshness | Missing |",
                 file=output,
             )
             print(
@@ -411,7 +343,7 @@ def run(providers, workflows):
                     row["status"],
                     *row["levels"].values(),
                     row.get("freshness", "untested"),
-                    row["event"] or "—",
+                    ", ".join(row["missing"]) or "—",
                 ]
                 print("| " + " | ".join(cells) + " |", file=output)
     if failed:

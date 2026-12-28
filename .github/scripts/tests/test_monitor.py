@@ -1,16 +1,15 @@
-"""Exercise scheduling, escalation, redaction and recovery without a network."""
+"""Exercise source checks and release qualification without a network."""
 
 import json
 import sys
 import unittest
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
-from thegeodesy.data import heartbeat
 from thegeodesy.data import monitoring as monitor
 
 
@@ -41,40 +40,13 @@ class MonitorTests(unittest.TestCase):
         manual = resource(access="manual", reason="Agreement required")
         monitor.validate({"atlas": manual})
         probe = Mock()
-        row = monitor.observe("atlas", manual, "daily", probe, {})
+        row = monitor.observe("atlas", manual, "daily", probe)
         self.assertEqual(row["status"], "manual")
         probe.assert_not_called()
         with self.assertRaises(ValueError):
             monitor.validate({"https://unknown": SOURCE})
         with self.assertRaises(ValueError):
             monitor.validate({"atlas": dict(SOURCE, access="manual")})
-
-    def test_incident_history(self):
-        probe = Mock(return_value=GOOD)
-
-        def observe(previous):
-            return monitor.observe("atlas", SOURCE, "daily", probe, previous)
-
-        first = observe({})
-        self.assertEqual(set(first["last_success"]), {"L1", "L2"})
-        probe.side_effect = HTTPError(
-            "url", 429, "secret", {"Retry-After": "600"}, None
-        )
-        one = observe(first)
-        self.assertEqual(one["attempts"], 1)
-        self.assertIsNone(one["event"])
-        two = observe(one)
-        self.assertEqual(two["event"], "opened")
-        three = observe(two)
-        self.assertIsNone(three["event"])
-        self.assertEqual(first["last_success"], three["last_success"])
-        self.assertNotIn("secret", json.dumps(three))
-        probe.side_effect = None
-        self.assertEqual(observe(three)["event"], "recovered")
-        changed = monitor.observe(
-            "atlas", dict(SOURCE, edition="2027"), "daily", probe, three
-        )
-        self.assertEqual(len(changed["history"]), 1)
 
     def test_retry_and_failure_classes(self):
         with patch.object(monitor.time, "sleep") as sleep:
@@ -95,9 +67,8 @@ class MonitorTests(unittest.TestCase):
             (KeyError, "unknown"),
         ]:
             probe = Mock(side_effect=error("sensitive"))
-            row = monitor.observe("atlas", SOURCE, "weekly", probe, {})
+            row = monitor.observe("atlas", SOURCE, "weekly", probe)
             self.assertEqual(row["status"], status)
-            self.assertEqual(row["event"], "opened")
             self.assertNotIn("sensitive", json.dumps(row))
             self.assertEqual(probe.call_count, 1)
 
@@ -111,70 +82,6 @@ class MonitorTests(unittest.TestCase):
         for evidence, status in [("unverified", "partial"), ("failed", "failed")]:
             row = monitor.sanitise({"levels": {"L1": "passed", "L3": evidence}})
             self.assertEqual(row["status"], status)
-
-    def test_scheduled_heartbeat(self):
-        now = datetime.now(UTC)
-        run = dict(
-            id=1,
-            display_title="Sources daily",
-            event="schedule",
-            run_attempt=1,
-            status="completed",
-            conclusion="failure",
-            created_at=now.isoformat(),
-        )
-        self.assertEqual(heartbeat.latest("daily", [run], now), 1)
-        for changes in [
-            dict(event="workflow_dispatch"),
-            dict(run_attempt=2),
-            dict(conclusion="cancelled"),
-            dict(display_title="Sources weekly"),
-            dict(created_at=(now - timedelta(days=3)).isoformat()),
-            dict(
-                status="in_progress", created_at=(now - timedelta(hours=4)).isoformat()
-            ),
-        ]:
-            with self.assertRaises(ValueError):
-                heartbeat.latest("daily", [dict(run, **changes)], now)
-        responses = [{"state": "active"}, {"workflow_runs": [run]}, {"artifacts": []}]
-        with (
-            patch.object(
-                heartbeat, "gh", side_effect=map(json.dumps, responses)
-            ) as api,
-            self.assertRaises(ValueError),
-        ):
-            heartbeat.find_report(
-                "daily", project="thegeodesy", inventory={"station": SOURCE}
-            )
-
-        self.assertEqual(
-            api.call_args.args[1], "repos/{owner}/{repo}/actions/runs/1/artifacts"
-        )
-
-    def test_partial_coverage_only_resolves_observed_failures(self):
-        item = resource(full=3, sha256="a" * 64)
-        probe = Mock(side_effect=PermissionError)
-        initial = monitor.observe("eop", item, "monthly", probe, {})
-        probe.side_effect = ValueError
-        changed = monitor.observe("eop", item, "monthly", probe, initial)
-        probe.side_effect = None
-        probe.return_value = GOOD
-        partial = monitor.observe("eop", item, "monthly", probe, changed)
-        self.assertEqual(partial["status"], "unknown")
-        self.assertIn("content", partial["incidents"])
-        self.assertNotIn("access", partial["incidents"])
-        probe.return_value = dict(
-            levels=dict(L1="passed", L2="passed", L3="passed"),
-            metrics=dict(bytes=32, sha256="a" * 64),
-        )
-        restored = monitor.observe("eop", item, "monthly", probe, partial)
-        self.assertEqual(restored["incidents"], [])
-
-    def test_missed_schedule(self):
-        stamp = date(2027, 1, 1)
-        self.assertEqual(heartbeat.due_date("daily", stamp), stamp)
-        self.assertEqual(heartbeat.due_date("weekly", stamp), date(2026, 12, 29))
-        self.assertEqual(heartbeat.due_date("monthly", stamp), date(2026, 12, 8))
 
     def test_report_survives_resource_failure(self):
         providers = SimpleNamespace(
@@ -204,191 +111,123 @@ class MonitorTests(unittest.TestCase):
 
 
 def test_installed_entry_points(monkeypatch):
-    """Both scripts delegate to the installed foundation in this checkout."""
+    """The monitor delegates to the installed foundation in this checkout."""
     import runpy
     import sys
     from unittest.mock import Mock
 
-    from thegeodesy.data import heartbeat, monitoring
+    from thegeodesy.data import monitoring
 
     scripts = Path(__file__).resolve().parents[1]
     monkeypatch.syspath_prepend(str(scripts))
     runner = Mock()
-    watchdog = Mock()
     monkeypatch.setattr(monitoring, "run", runner)
-    monkeypatch.setattr(heartbeat, "main", watchdog)
 
     runpy.run_path(str(scripts / "monitor.py"), run_name="__main__")
     runner.assert_called_once_with(
         sys.modules["providers"], scripts.parent / "workflows"
     )
-    runpy.run_path(str(scripts / "heartbeat.py"), run_name="__main__")
-    watchdog.assert_called_once_with()
 
 
-def test_scheduled_history_is_scoped_to_its_project(tmp_path, monkeypatch):
+def test_candidate_requires_complete_current_evidence(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.chdir(tmp_path)
+    item = resource(full=3, sha256="a" * 64)
+    good = dict(
+        levels=dict(L1="passed", L2="passed", L3="passed"),
+        metrics=dict(bytes=32, sha256="a" * 64),
+    )
+    providers = SimpleNamespace(
+        PROJECT="thegeodesy", inventory=lambda: {"a": item}, probe=Mock()
+    )
+    monkeypatch.setattr(sys, "argv", ["monitor", "candidate"])
+    for response in (
+        GOOD,
+        good | {"status": "degraded"},
+        good | {"freshness": "stale"},
+        good | {"metrics": dict(bytes=32, sha256="b" * 64)},
+        dict(levels=dict(L1="passed", L2="passed", L3="skipped")),
+    ):
+        providers.probe.return_value = response
+        with pytest.raises(SystemExit):
+            monitor.run(providers, tmp_path)
+    providers.probe.return_value = good
+    monitor.run(providers, tmp_path)
+    assert json.loads(Path("report.json").read_text())["scope"] == "diagnostic"
+    monkeypatch.setattr(
+        sys, "argv", ["monitor", "candidate", "--entry", "a", "--distributions", "dist"]
+    )
+    with pytest.raises(ValueError, match="coverage"):
+        monitor.run(providers, tmp_path)
+
+
+def test_schedule_is_independent_and_cannot_qualify(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
     providers = SimpleNamespace(
         PROJECT="thegeodesy",
-        inventory=lambda: {"station": SOURCE},
+        inventory=lambda: {"a": SOURCE},
         probe=Mock(return_value=GOOD),
     )
-    report = tmp_path / "report.json"
-    prior = tmp_path / "prior.json"
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["monitor", "daily", "--output", str(report), "--previous", str(prior)],
-    )
-    monkeypatch.setenv("GITHUB_RUN_ID", "100")
-    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
-    prior.write_text('{"bootstrap":true}')
-    monitor.run(providers, tmp_path)
-    first = json.loads(report.read_text())
-    monkeypatch.setenv("GITHUB_RUN_ID", "101")
-    for change, expected in [
-        ({}, 2),
-        ({"project": "another"}, 1),
-        ({"mode": "weekly"}, 1),
-        ({"schema": 1}, 1),
-        ({"trigger": "manual"}, 1),
-    ]:
-        prior.write_text(json.dumps(first | change))
-        if change:
-            import pytest
-
-            with pytest.raises(ValueError):
-                monitor.run(providers, tmp_path)
-            continue
-        monitor.run(providers, tmp_path)
-        row = json.loads(report.read_text())["resources"]["station"]
-        assert len(row["history"]) == expected
-
-
-def test_incomplete_candidate_cannot_resolve_an_integrity_incident():
-    item = resource(full=3, sha256="a" * 64)
-    first = monitor.observe(
-        "a",
-        item,
-        "candidate",
-        lambda *_: dict(levels={"L3": "failed"}, status="content"),
-        {},
-    )
-    for response in (
-        dict(levels={"L1": "passed"}),
-        dict(levels={}, status="degraded"),
-        dict(levels={"L1": "passed", "L3": "skipped"}),
-        dict(
-            levels=dict(L1="passed", L2="passed", L3="passed"),
-            metrics={"bytes": 32, "sha256": "b" * 64},
-        ),
-    ):
-        row = monitor.observe(
-            "a", item, "candidate", Mock(return_value=response), first
-        )
-        assert "content" in row["incidents"]
-        assert "L3" in row["missing"]
-        assert row["status"] not in ("healthy", "degraded")
-        assert "L3" not in row["last_success"]
-
-
-def test_report_provenance_and_optional_levels(tmp_path, monkeypatch):
-    from copy import deepcopy
-
-    import pytest
-
-    item = resource()
-    providers = SimpleNamespace(
-        PROJECT="thegeodesy",
-        inventory=lambda: {"one": item},
-        probe=lambda *_: dict(levels=dict(L1="passed", L2="unverified")),
-    )
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
-    monkeypatch.setenv("GITHUB_RUN_ID", "12")
-    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
-    Path("start").write_text('{"bootstrap":true}')
-    monkeypatch.setattr(sys, "argv", ["monitor", "daily", "--previous", "start"])
+    monkeypatch.setattr(sys, "argv", ["monitor", "daily"])
     monitor.run(providers, tmp_path)
     report = json.loads(Path("report.json").read_text())
-
-    def check(value):
-        monitor.check_report(
-            value,
-            "thegeodesy",
-            "daily",
-            providers.inventory(),
-            run=12,
-            revision="a" * 40,
-        )
-
-    check(report)
-    for change in (
-        dict(run="21"),
-        dict(revision="b" * 40),
-        dict(resources={}),
-        dict(completed="2000-01-01T00:00:00Z"),
-        dict(history_gap="9"),
-    ):
-        with pytest.raises(ValueError):
-            check(report | change)
-    for change in (
-        dict(attempts=0),
-        dict(reserved_bytes=0),
-        dict(identity="c" * 64),
-        dict(last_success={}),
-        dict(required=[]),
-        dict(status="manual"),
-    ):
-        altered = deepcopy(report)
-        altered["resources"]["one"].update(change)
-        with pytest.raises(ValueError):
-            check(altered)
-    Path("start").write_text('{"history_unavailable":true}')
-    with pytest.raises(SystemExit):
-        monitor.run(providers, tmp_path)
-    gap = json.loads(Path("report.json").read_text())
-    assert gap["history_gap"] == "12" and gap["resources"]["one"]["attempts"] == 1
+    assert report["resources"]["a"]["status"] == "healthy"
+    assert "artifacts" not in report and "scope" not in report
+    for mode in ("daily", "inventory", "monthly"):
+        monkeypatch.setattr(sys, "argv", ["monitor", mode, "--distributions", "dist"])
+        with pytest.raises(ValueError, match="candidate"):
+            monitor.run(providers, tmp_path)
 
 
-def test_watchdog_checks_actual_artifact():
-    now = datetime.now(UTC)
-    run = dict(
-        id=14,
-        display_title="Sources daily",
-        event="schedule",
-        run_attempt=1,
-        status="completed",
-        conclusion="success",
-        created_at=now.isoformat(),
-        updated_at=now.isoformat(),
-        head_sha="a" * 40,
-    )
-    calls = iter(
-        [
-            {"state": "active"},
-            {"workflow_runs": [run]},
-            {"artifacts": [{"name": "sources-daily", "expired": False}]},
-        ]
-    )
-
-    def gh(*args):
-        if args[0] == "run":
-            (Path(args[-1]) / "report.json").write_text('{"resources":{}}')
-            return ""
-        return json.dumps(next(calls))
-
+def test_bound_candidate_requires_public_checks_and_manual_review(
+    tmp_path, monkeypatch
+):
     import pytest
 
-    with (
-        patch.object(heartbeat, "gh", side_effect=gh) as api,
-        pytest.raises((KeyError, ValueError)),
-    ):
-        heartbeat.find_report(
-            "daily", project="thegeodesy", inventory={"a": SOURCE}, watchdog=True
-        )
-    assert api.call_args.args[:2] == ("run", "download")
+    from thegeodesy.data._resources import contract, fingerprint
+
+    manual = resource(access="manual", reason="Agreement required")
+    providers = SimpleNamespace(
+        PROJECT="thegeodesy",
+        inventory=lambda: {"a": SOURCE, "b": manual},
+        probe=Mock(return_value=GOOD),
+    )
+    record = dict(
+        identity=contract(manual),
+        revision="a" * 40,
+        reviewer="observer",
+        date=datetime.now(UTC).date().isoformat(),
+        rights=True,
+        route="local",
+        edition=manual["edition"],
+        reference="review-1",
+        levels=GOOD["levels"],
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_SHA", record["revision"])
+    monkeypatch.setenv("SOURCE_REVIEWS", json.dumps({"b": record}))
+    monkeypatch.delenv("SOURCE_RECEIPTS", raising=False)
+    monkeypatch.setattr(
+        sys, "argv", ["monitor", "candidate", "--distributions", "dist"]
+    )
+    binding = Mock(return_value={"fixture.whl": "b" * 64, "fixture.tar.gz": "c" * 64})
+    monkeypatch.setattr(monitor, "binding", binding)
+    with pytest.raises(SystemExit):
+        monitor.run(providers, tmp_path)
+    binding.assert_called_once_with(Path("dist"), providers.PROJECT)
+    monkeypatch.setenv("SOURCE_RECEIPTS", json.dumps({"b": fingerprint(record)}))
+    providers.probe.return_value = GOOD | {"status": "degraded"}
+    with pytest.raises(SystemExit):
+        monitor.run(providers, tmp_path)
+    providers.probe.return_value = GOOD
+    monitor.run(providers, tmp_path)
+    report = json.loads(Path("report.json").read_text())
+    assert report["scope"] == "release" and report["artifacts"] == binding.return_value
+    assert report["resources"]["b"]["review"]["evidence_sha256"] == fingerprint(record)
 
 
 def test_approval_and_contract_binding():
@@ -419,31 +258,21 @@ def test_approval_and_contract_binding():
     assert not manual_review(record, item, "b" * 40, fingerprint(record))
 
 
-def test_supervision_is_persistent_and_detects_missing_status(tmp_path, monkeypatch):
-    from thegeodesy.data import supervision
-
-    now = datetime.now(UTC)
-    monkeypatch.setattr(supervision, "_collect", Mock(side_effect=ValueError))
-    assert len(supervision.publish(tmp_path, now)) == 3
-    supervision.publish(tmp_path, now)
-    log = tmp_path / "notifications.jsonl"
-    assert len(log.read_text().splitlines()) == 3
-    monkeypatch.setattr(
-        supervision, "_collect", lambda *_: ({"daily/site": "healthy"}, {})
-    )
-    assert not supervision.publish(tmp_path, now)
-    assert log.read_text().count("recovered") == 3
-
-
 def test_release_requires_qualified_distributions():
     workflows = Path(__file__).resolve().parents[2] / "workflows"
     release = (workflows / "release.yml").read_text()
     assert "needs: [checks, qualify]" in release
     assert "needs: [publish, qualify]" in release
-    assert "heartbeat.py --release" in release
+    assert "heartbeat" not in release and "--previous" not in release
     assert "monitor.py candidate --distributions dist" in release
     assert release.count("needs.qualify.outputs.manifest") == 2
-    assert "environment: source-review" in release
-    for job in ("data-watchdog", "data-sources", "data-integrity"):
+    assert "source-review" not in release
+    assert "continue-on-error" not in release
+    assert not (workflows / "data-watchdog.yml").exists()
+    assert (
+        "Report overdue source checks" in (workflows / "data-sources.yml").read_text()
+    )
+    for job in ("data-sources", "data-integrity"):
         workflow = (workflows / (job + ".yml")).read_text()
-        assert workflow.index("inventory --manifest") < workflow.index("heartbeat.py")
+        assert "schedule:" in workflow and "--previous" not in workflow
+        assert 'monitor.py "$MODE"' in workflow
