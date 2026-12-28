@@ -77,6 +77,131 @@ class Ellipsoid:
         """First eccentricity squared, f (2 - f)."""
         return self.flattening * (2 - self.flattening)
 
+    @property
+    def semi_minor_axis(self):
+        """Polar radius b = a(1 - f) in metres."""
+        return self._radius * (1 - self.flattening) * u.m
+
+    @property
+    def linear_eccentricity(self):
+        """Focal distance from the centre, a e, in metres."""
+        return self._radius * np.sqrt(self.eccentricity_squared) * u.m
+
+    @property
+    def second_eccentricity_squared(self):
+        """Squared ratio of the linear eccentricity to the polar radius."""
+        return self.eccentricity_squared / (1 - self.flattening) ** 2
+
+    @property
+    def surface_area(self):
+        """Area of the entire reference surface in square metres.
+
+        Integrate the surface of revolution of (a cos β, b sin β)
+        over parametric latitude β. The factor atanh(e)/e tends to
+        one on a sphere. Evaluate atanh(e) as asinh(a e/b) so a
+        rounded eccentricity of one remains regular for b > 0.
+        """
+        ratio = 1 - self.flattening
+        e = np.sqrt(self.eccentricity_squared)
+        factor = np.arcsinh(e / ratio) / e if e else 1.0
+        return 2 * np.pi * self._radius**2 * (1 + ratio**2 * factor) * u.m**2
+
+    @property
+    def volume(self):
+        """Enclosed volume 4π a² b/3 in cubic metres."""
+        return (4 * np.pi / 3) * self.semi_major_axis**2 * self.semi_minor_axis
+
+    @property
+    def authalic_radius(self):
+        """Radius of the sphere of equal area in metres."""
+        return np.sqrt(self.surface_area / (4 * np.pi))
+
+    @property
+    def volumetric_radius(self):
+        """Radius of the sphere of equal volume in metres."""
+        return self.semi_major_axis * np.cbrt(1 - self.flattening)
+
+    @property
+    def mean_radius(self):
+        """Arithmetic mean of the three semi-axes in metres."""
+        return self.semi_major_axis * (1 - self.flattening / 3)
+
+    def curvature_radii(self, latitude):
+        """Return meridian and prime vertical radii on the reference surface.
+
+        Parameters
+        ----------
+        latitude : pint.Quantity
+            Geodetic latitude in angular units within ±90°, scalar or array.
+
+        Returns
+        -------
+        CurvatureRadii
+            Principal radii M and N in metres, each with the input shape.
+
+        Raises
+        ------
+        TypeError, ValueError
+            For missing angular units, masked or invalid latitudes.
+
+        Notes
+        -----
+        Differentiating the surface point along the meridian and
+        the parallel gives scale factors M and N cos φ. With
+        d = cos²φ + (b/a)² sin²φ, N = a/√d and M = N (b/a)²/d.
+        At either pole M = N = a²/b.
+
+        Examples
+        --------
+        >>> from thegeodesy import u
+        >>> globe = Ellipsoid("demo", "Earth", 6000*u.km, 0)
+        >>> float(globe.curvature_radii(30*u.deg).meridian.m_as(u.km))
+        6000.0
+        """
+        m, n = _radii(self, _latitude(latitude))
+        return CurvatureRadii(m * u.m, n * u.m)
+
+
+class CurvatureRadii(NamedTuple):
+    """Meridian and prime vertical radii of curvature in metres."""
+
+    meridian: u.Quantity
+    prime_vertical: u.Quantity
+
+    @property
+    def mean_curvature(self):
+        """Positive mean curvature (1/M + 1/N)/2 in reciprocal metres."""
+        return (1 / self.meridian + 1 / self.prime_vertical) / 2
+
+    @property
+    def gaussian_curvature(self):
+        """Gaussian curvature 1/(M N) in reciprocal square metres."""
+        return 1 / (self.meridian * self.prime_vertical)
+
+
+def _exact(value, unit):
+    """Check real, finite and unmasked inputs before changing units."""
+    if not isinstance(value, u.Quantity):
+        raise TypeError("Supply a quantity with explicit units")
+    x = value.magnitude
+    if np.ma.is_masked(x) or np.asarray(x).dtype.kind not in "iuf":
+        raise ValueError("Expected real unmasked values")
+    result = np.asarray(magnitude_in(value.astype(float), unit))
+    if not np.isfinite(result).all():
+        raise ValueError("Expected finite values")
+    return result
+
+
+def _latitude(value):
+    phi = _exact(value, u.rad)
+    # An exact quarter turn in arcminutes or gradians can convert
+    # one ulp past the pole. Test the boundary in the supplied unit.
+    limit = (0.25 * u.rev).m_as(value.units)
+    raw = np.asarray(value.magnitude, dtype=float)
+    if np.any(abs(raw) > limit):
+        raise ValueError("Latitude must be within ±90 degrees")
+    return np.where(abs(raw) == limit, np.copysign(np.pi / 2, phi), phi)
+
 
 class Geodetic(NamedTuple):
     """Geodetic latitude, east longitude (rad) and ellipsoidal height (m)."""
@@ -101,12 +226,18 @@ def _basis(phi, lam):
     return np.array([[-s * x, -y, c * x], [-s * y, x, c * y], [c, 0, s]])
 
 
+def _radii(ellipsoid, phi):
+    ratio = (1 - ellipsoid.flattening) ** 2
+    cos = np.where(abs(phi) == np.pi / 2, 0.0, np.cos(phi))
+    d = cos**2 + ratio * np.sin(phi) ** 2 if ellipsoid.flattening else np.ones_like(phi)
+    n = ellipsoid._radius / np.sqrt(d)
+    return n * ratio / d, n
+
+
 def _scales(ellipsoid, phi, height):
     """Meridional and prime vertical radii, including the specified height."""
-    ratio = (1 - ellipsoid.flattening) ** 2
-    d = np.cos(phi) ** 2 + ratio * np.sin(phi) ** 2
-    n = ellipsoid._radius / np.sqrt(d)
-    return np.array([n * ratio / d + height, n + height, 1])
+    m, n = _radii(ellipsoid, phi)
+    return np.array([m + height, n + height, 1])
 
 
 def _normal_coordinates(ell, xyz):
