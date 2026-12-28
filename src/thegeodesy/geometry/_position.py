@@ -11,6 +11,8 @@ from scipy.optimize import brentq
 from thegeodesy.metrology import Quantity, magnitude_in, propagate, u
 from thegeodesy.referencing import Epoch
 
+from ._confocal import Confocal, ConfocalMetric, _axis_squared, _frame
+
 
 def _label(value):
     if not isinstance(value, str) or not value or value.strip() != value:
@@ -356,6 +358,123 @@ class Position:
         position, independent of the flattening of the reference surface.
         """
         return cls._forward(latitude, longitude, radius, ellipsoid, frame, epoch, True)
+
+    @classmethod
+    def from_confocal(cls, latitude, longitude, axis, *, ellipsoid, frame, epoch):
+        """Locate a point by ellipsoidal-harmonic coordinates.
+
+        Parameters
+        ----------
+        latitude, longitude : Quantity or pint.Quantity
+            Scalar reduced latitude β within ±90° and east longitude λ.
+        axis : Quantity or pint.Quantity
+            Positive polar semi-axis v of the spheroid through the point.
+        ellipsoid, frame, epoch
+            As for Position. The fixed linear eccentricity E belongs to
+            the reference ellipsoid.
+
+        Returns
+        -------
+        Position
+            Dated Cartesian position with first-order signed responses.
+
+        Raises
+        ------
+        ValueError, TypeError
+            For an invalid surface, coordinate, epoch or frame.
+
+        Notes
+        -----
+        Revolve the ellipse with horizontal radius sqrt(v²+E²) cos β
+        and z = v sin β about the polar axis. The polar semi-axis is
+        a length measured from the centre. It differs from height.
+
+        Examples
+        --------
+        >>> from thegeodesy import u
+        >>> from thegeodesy.referencing import Epoch
+        >>> e = Ellipsoid("demo", "Earth", 5*u.km, 0.2)
+        >>> p = Position.from_confocal(0*u.deg, 0*u.deg, 4*u.km,
+        ...     ellipsoid=e, frame="F", epoch=Epoch(2451545, scale="tt"))
+        >>> round(float(p.xyz.nominal.m_as(u.km)[0]), 6)
+        5.0
+        """
+        if not isinstance(ellipsoid, Ellipsoid):
+            raise TypeError("Expected an Ellipsoid")
+        inputs = (
+            _measurement(latitude, u.rad),
+            _measurement(longitude, u.rad),
+            _measurement(axis, u.m),
+        )
+        angle = latitude.nominal if isinstance(latitude, Quantity) else latitude
+        beta = float(_latitude(angle))
+        lon, v = (float(q.nominal.magnitude) for q in inputs[1:])
+        if v <= 0:
+            raise ValueError("Expected a positive polar axis")
+        s, c = np.sin(beta), 0.0 if abs(beta) == np.pi / 2 else np.cos(beta)
+        focal = ellipsoid.linear_eccentricity.m_as(u.m)
+        basis, scales = _frame(s, c, lon, v, focal)
+        rho = scales[1]
+        xyz = np.array([rho * np.cos(lon), rho * np.sin(lon), v * s])
+        if xyz[2] == 0 and min(rho, np.hypot(xyz[0], xyz[1])) <= focal:
+            raise ValueError("The point rounds onto the focal disc")
+        jac = basis.T * scales
+        result = propagate(
+            xyz * u.m, *((q, jac[:, i : i + 1]) for i, q in enumerate(inputs))
+        )
+        return cls(result, ellipsoid, frame, epoch)
+
+    def _confocal(self):
+        x, y, z = self.xyz.nominal.magnitude
+        rho = np.hypot(x, y)
+        focal = self.ellipsoid.linear_eccentricity.m_as(u.m)
+        v = np.sqrt(_axis_squared(rho, z, focal * focal))
+        if not np.isfinite(v) or v <= 0:
+            raise ValueError("Cannot resolve a positive confocal axis")
+        s, c = z / v, rho / np.hypot(v, focal)
+        lon = np.arctan2(y, x) if rho else 0.0
+        directions, scales = _frame(s, c, lon, v, focal)
+        scales[1] = rho
+        return (np.arctan2(s, c), lon, v), directions, scales
+
+    @property
+    def confocal(self):
+        """Return reduced latitude, east longitude and polar axis with uncertainty.
+
+        Solve rho²/(v² + E²) + z²/v² = 1 for the positive polar axis v,
+        where rho is distance to the rotation axis. Reject the focal disc.
+        On the rotation axis set longitude to zero for an exact horizontal
+        location and reject singular angular uncertainties.
+        """
+        values, jac, scales = self._confocal()
+        if not scales[1]:
+            if any(matrix[:2].nnz for matrix in self.xyz.responses.values()):
+                raise ValueError("Angular uncertainty is singular at a pole")
+            jac[:2] = 0
+            scales[1] = 1
+        jac /= scales[:, None]
+        return Confocal(
+            *(
+                propagate(v * unit, (self.xyz, jac[i : i + 1]))
+                for i, (v, unit) in enumerate(
+                    zip(values, (u.rad, u.rad, u.m), strict=True)
+                )
+            )
+        )
+
+    @property
+    def confocal_metric(self):
+        """Return the nominal confocal basis and scale factors at this point.
+
+        The latitude scale is h = sqrt(v² + E² sin² β). Longitude
+        has scale rho and the polar axis scale is h/sqrt(v² + E²).
+        At a pole the zero meridian fixes the horizontal axes.
+        The focal disc has no unique regular basis.
+        """
+        _, basis, scales = self._confocal()
+        return ConfocalMetric(
+            basis, scales[0] * u.m / u.rad, scales[1] * u.m / u.rad, float(scales[2])
+        )
 
     @classmethod
     def _forward(cls, lat, lon, length, ellipsoid, frame, epoch, spherical):

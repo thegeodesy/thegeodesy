@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from thegeodesy.geometry._confocal import _axis_squared
 from thegeodesy.metrology import Quantity, propagate, u
 from thegeodesy.metrology._quantity import _elementwise
 
@@ -40,19 +41,7 @@ def _closed(phi, h, field):
 
     # Solve x²/(v²+E²) + z²/v² = 1 for the positive confocal axis.
     e2 = field.e2 * a * a
-    d = x * x + z * z - e2
-    if np.any((d.real <= 0) & (z.real == 0)):
-        raise ValueError("Normal gravity is singular on the focal disc")
-    root = np.sqrt(d * d + 4 * e2 * z * z)
-    if np.any(d.real < 0):
-        # Rationalise the smaller difference inside the focal radius.
-        axis2 = np.where(
-            d.real < 0,
-            2 * e2 * z * z / np.where(d.real < 0, root - d, 1),
-            (d + root) / 2,
-        )
-    else:
-        axis2 = (d + root) / 2
+    axis2 = _axis_squared(x, z, e2)
     v = np.sqrt(axis2)
     return _confocal(z / v, x / np.sqrt(axis2 + e2), v, field)[2]
 

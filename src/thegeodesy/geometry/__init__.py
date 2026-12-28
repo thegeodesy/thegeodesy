@@ -1,5 +1,6 @@
 """Point coordinates and geometry within a reference frame."""
 
+from ._confocal import Confocal, ConfocalMetric
 from ._position import CurvatureRadii, Ellipsoid, Geodetic, Position, Spherical
 from ._support import (
     DirectedEndpoints,
@@ -18,6 +19,8 @@ from ._surface import (
 
 __all__ = [
     "AuxiliaryLatitudes",
+    "Confocal",
+    "ConfocalMetric",
     "CurvatureRadii",
     "DirectedEndpoints",
     "Ellipsoid",
