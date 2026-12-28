@@ -16,8 +16,18 @@ from thegeodesy.data.records import load_record, save_record
 from thegeodesy.data.spatial import LocatedObservations
 from thegeodesy.data.stations import StationTable, export_stations, restore_stations
 from thegeodesy.earth import permanent_tide
-from thegeodesy.fields import FieldSites
-from thegeodesy.geometry import Ellipsoid, Position, Site
+from thegeodesy.fields import FieldSites, local_components
+from thegeodesy.geometry import (
+    Ellipsoid,
+    GeodesicPath,
+    LocalFrame,
+    Position,
+    Site,
+    auxiliary_latitudes,
+    meridian_arc,
+    parallel_arc,
+    spherical_distance,
+)
 from thegeodesy.gravity import (
     GRS80,
     harmonic_observables,
@@ -87,6 +97,41 @@ sample = sample_harmonics(
 np.testing.assert_allclose(
     sample.field.gradient.components[1].values.nominal.magnitude, [10, -30], rtol=2e-15
 )
+# The Y axis points east at the north pole on
+# meridian zero and up at the equatorial station on meridian 90°.
+east, north, up = local_components(
+    sample.field.gradient, pole_longitudes={"north": 0 * u.deg}
+)
+np.testing.assert_allclose(east.values.nominal.magnitude[0], 10, rtol=2e-15)
+np.testing.assert_allclose(up.values.nominal.magnitude[1], -30, rtol=2e-15)
+
+# A quarter circumference in two legs with a turn at the antimeridian.
+route = GeodesicPath([0, 0, 60] * u.deg, [150, 180, 180] * u.deg, ellipsoid=sphere)
+np.testing.assert_allclose(route.length.m_as(u.km), 3200 * np.pi, rtol=1e-15)
+mid = route.sample(route.length / 2)
+np.testing.assert_allclose(mid.latitude.m_as(u.deg), 15, atol=1e-13, rtol=0)
+angle = spherical_distance(0 * u.deg, 180 * u.deg, mid.latitude, mid.longitude)
+np.testing.assert_allclose(angle.m_as(u.deg), 15, atol=1e-13, rtol=0)
+for arc in (meridian_arc, parallel_arc):
+    length = arc(0 * u.deg, 90 * u.deg, ellipsoid=sphere)
+    np.testing.assert_allclose(length.m_as(u.km), 3200 * np.pi, rtol=1e-15)
+
+# A 3-4-5 meridian ellipse has focal length 3. The reduced
+# latitude of a surface point is its confocal latitude.
+oblate = Ellipsoid("ellipse", "test", 5 * u.km, 0.2)
+np.testing.assert_allclose(oblate.linear_eccentricity.m_as(u.km), 3, rtol=1e-15)
+beta = auxiliary_latitudes(45 * u.deg, ellipsoid=oblate).reduced
+p = Position.from_confocal(
+    beta, 0 * u.deg, 4 * u.km, ellipsoid=oblate, frame="F", epoch=utc
+)
+np.testing.assert_allclose(
+    p.geodetic.latitude.nominal.m_as(u.deg), 45, atol=1e-13, rtol=0
+)
+np.testing.assert_allclose(p.confocal.axis.nominal.m_as(u.km), 4, rtol=1e-15)
+np.testing.assert_allclose(
+    LocalFrame(p).matrix[2], np.array([1, 0, 1]) / np.sqrt(2), rtol=2e-15
+)
+
 tide = permanent_tide(points)
 op = ObservationOperator(
     points.ids, {"change": ObservationRow("difference", points.ids, (-1, 1))}
