@@ -116,4 +116,7 @@ jobs:
             uv pip check --python "$interpreter"
             "$interpreter" -I .github/scripts/check_install.py
             "$interpreter" -I -m pytest tests
+            uv pip install --python "$interpreter" "${artifact}[tables]"
+            uv pip check --python "$interpreter"
+            "$interpreter" -I .github/scripts/check_install.py --tables
           done
