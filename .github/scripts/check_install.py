@@ -1,14 +1,20 @@
-"""Check a clean distribution with and without the optional table adapter."""
+"""Check a clean distribution with and without optional adapters."""
 
 import sys
+from hashlib import sha256
 from importlib.metadata import distributions, version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
 import thegeodesy
 from thegeodesy import u
-from thegeodesy.metrology import Quantity, QuantityState
+from thegeodesy.data import DatasetFile, ObservationVector
+from thegeodesy.data.records import load_record, save_record
+from thegeodesy.data.spatial import LocatedObservations
+from thegeodesy.geometry import Ellipsoid, Position, Site
+from thegeodesy.metrology import Quantity, QuantityState, SourceRegistry
 from thegeodesy.referencing import Epoch, Interval, epoch_record, restore_epoch
 
 root = Path(__file__).resolve().parents[2]
@@ -49,3 +55,38 @@ np.testing.assert_allclose(
 
 if "--tables" in sys.argv:
     assert zero.uncertainty.table().shape[0] == 1
+
+# Replay a moved record containing two independently saved observations.
+assert ("pooch" in installed) == ("--fetch" in sys.argv)
+assert "pooch" not in sys.modules
+with TemporaryDirectory() as folder:
+    base = Path(folder)
+    old = base / "input"
+    old.mkdir()
+    surface = Ellipsoid("sphere", "test", 6371 * u.km, 0)
+    mark = Site("A", Position([6371, 0, 0] * u.km, surface, "test", utc))
+    for index, value in enumerate((a.restore(), b.restore())):
+        obs = ObservationVector([str(index)], Quantity.stack([value]))
+        save_record(old / str(index), LocatedObservations(obs, {str(index): mark}))
+    assert "pooch" not in sys.modules
+    moved = old.rename(base / "moved")
+    sources = SourceRegistry()
+    right, left = (load_record(moved / name, sources=sources) for name in ("1", "0"))
+    difference = right.observations.values - left.observations.values
+    np.testing.assert_allclose(difference.nominal.m_as(u.mm), [1], rtol=0, atol=0)
+    np.testing.assert_allclose(difference.uncertainty.std.m_as(u.mm), [0.5], rtol=1e-15)
+    assert right.support["1"].position.epoch == utc
+
+    data = b"synthetic"
+    entry = DatasetFile(
+        "a", "1", "a.dat", len(data), sha256(data).hexdigest(), "https://example.org/a"
+    )
+    if "--fetch" in sys.argv:
+
+        def transfer(url, output, pooch):
+            Path(output).write_bytes(data)
+
+        entry.fetch(moved, downloader=transfer)
+    else:
+        (moved / entry.filename).write_bytes(data)
+    assert entry.verify(moved).read_bytes() == data
