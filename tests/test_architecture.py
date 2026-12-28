@@ -1,8 +1,11 @@
+import subprocess
+import sys
 from pathlib import Path
 
 TOP_LEVEL_PACKAGES = {
     "numerics",
     "geometry",
+    "fields",
     "physics",
     "gravity",
     "celestial",
@@ -41,3 +44,19 @@ def test_top_level_packages_have_init():
     }
 
     assert not missing, f"Top-level packages without __init__.py: {missing}"
+
+
+def test_fields_import_without_physical_models_or_applications():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import thegeodesy.fields
+for name in ("thegeodesy.gravity", "thegeodesy.earth", "pygeoid", "gmeterpy"):
+    assert name not in sys.modules, name
+""",
+        ],
+        check=True,
+    )
