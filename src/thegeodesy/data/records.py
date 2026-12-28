@@ -35,6 +35,7 @@ from thegeodesy.referencing.stations import (
     StationSegment,
 )
 
+from ._datasets import DatasetFile, DatasetManifest
 from ._observations import ObservationVector
 from .spatial import LocatedObservations
 
@@ -45,6 +46,8 @@ _CLASSES = {
     cls.__name__: cls
     for cls in (
         Position,
+        DatasetFile,
+        DatasetManifest,
         Site,
         DirectedEndpoints,
         Line,
@@ -259,7 +262,8 @@ def scientific_record(value):
     value
         A Quantity, Epoch, Position, Ellipsoid, site, endpoint pair, line,
         cell, station segment or history, tie, local height, ObservationVector
-        or LocatedObservations. Combine these in lists, tuples or text-keyed
+        LocatedObservations, DatasetFile or DatasetManifest. Combine these
+        in lists, tuples or text-keyed
         mappings with finite JSON scalars. Mapping order has no meaning.
         Use explicit IDs for observation order. Use the shared registry's
         geodetic units and their products. Unsupported units raise ValueError.

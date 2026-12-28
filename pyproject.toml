@@ -22,7 +22,8 @@ dependencies = ["numpy", "pint>=0.26.2", "pyerfa>=2", "scipy"]
 
 [project.optional-dependencies]
 tables = ["pandas"]
-dev = ["GTC==1.5.2", "build", "check-wheel-contents", "pandas", "pre-commit", "pytest", "ruff", "twine"]
+fetch = ["pooch>=1.9"]
+dev = ["GTC==1.5.2", "build", "check-wheel-contents", "pandas", "pooch>=1.9", "pre-commit", "pytest", "ruff", "twine"]
 
 [project.urls]
 Homepage = "https://github.com/thegeodesy/thegeodesy"
