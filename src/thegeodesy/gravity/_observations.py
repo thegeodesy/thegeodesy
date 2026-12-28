@@ -36,6 +36,15 @@ def _measured(value, unit):
     return value.to(unit)
 
 
+def _fractional(q):
+    """Zero-centred fractional responses of a nonzero scalar or vector."""
+    x = q.nominal.magnitude
+    responses = q.responses
+    for effect in responses.values():
+        effect.data /= np.repeat(np.atleast_1d(x), np.diff(effect.indptr))
+    return Quantity.from_responses(np.zeros_like(x) * u.dimensionless, responses)
+
+
 def _derivative(rows):
     n = len(rows)
     return sparse.csr_matrix(
@@ -119,7 +128,7 @@ def harmonic_observables(
     """
     sites = _measured(xyz, u.m)
     mass = _measured(gm, _GM)
-    parameter, _, rate = _parameters(
+    _, _, rate = _parameters(
         coefficients, mass.nominal, reference_radius, omega, block_size
     )
     data = sites.nominal.magnitude
@@ -172,10 +181,7 @@ def harmonic_observables(
     # Normalise the signed parameter responses before multiplying by
     # the field. A common fractional GM error can then cancel exactly
     # against the same fractional change in the coefficient series.
-    responses = mass.responses
-    for effect in responses.values():
-        effect.data /= parameter
-    fractional = Quantity.from_responses(0 * u.dimensionless, responses)
+    fractional = _fractional(mass)
     mass_terms = _project(potential, gravitational, radial, unit)
     paths = [
         [(sites, _derivative(d)), (fractional, m[:, None])]
