@@ -6,8 +6,15 @@ from numbers import Integral, Real
 
 import numpy as np
 
+from ._diagnostics import diagnose_linear
 from ._implicit import ConvergenceError
 from ._linear import _EPS, _array, _cholesky, _inputs, _whiten, adjust_linear
+
+
+def _valid_label(g):
+    return (isinstance(g, Integral) and not isinstance(g, bool)) or (
+        isinstance(g, str) and g and g.strip() == g
+    )
 
 
 def _partition(groups, n, cutoff):
@@ -16,13 +23,7 @@ def _partition(groups, n, cutoff):
     if isinstance(groups, str | bytes | Set | Mapping):
         raise TypeError("Supply ordered group labels")
     labels = tuple(groups)
-    if len(labels) != n or any(
-        isinstance(g, bool)
-        or not (
-            isinstance(g, Integral) or (isinstance(g, str) and g and g.strip() == g)
-        )
-        for g in labels
-    ):
+    if len(labels) != n or not all(_valid_label(g) for g in labels):
         raise ValueError("Supply one integer or non-blank string group per observation")
     keys = tuple(dict.fromkeys(labels))
     numbers = {g: i for i, g in enumerate(keys)}
@@ -91,6 +92,9 @@ class _Problem:
     index: np.ndarray
     cutoff: np.ndarray
     rcond: float
+    column_scales: np.ndarray | None
+    rtol: float
+    max_iterations: int
 
     def system(self):
         """Append the Gaussian source equations below the whitened data."""
@@ -135,6 +139,75 @@ class HuberAdjustment:
     objective: float
     iterations: int
     _problem: _Problem = field(repr=False)
+
+    def diagnostics(self, patterns=None, *, targets=None, alpha=0.05, power=0.8):
+        """Test shifts against the original quadratic reference fit.
+
+        Parameters
+        ----------
+        patterns, targets : array_like, optional
+            Signed fault columns and parameter contrasts in the units
+            of ``diagnose_linear``. Both default to identity matrices.
+        alpha, power : float, optional
+            Family false-alarm bound and detection probability, default
+            0.05 and 0.8.
+
+        Returns
+        -------
+        FaultDiagnostics
+            Gaussian reference tests using all rows and the known total
+            covariance before adaptive weighting.
+        """
+        p = self._problem
+        return diagnose_linear(
+            p.design,
+            p.observations,
+            p.covariance,
+            patterns,
+            targets=targets,
+            alpha=alpha,
+            power=power,
+        )
+
+    def leave_group_out(self, group):
+        """Refit without one group to measure its influence on a target.
+
+        Parameters
+        ----------
+        group : str or int
+            One label from ``groups``. Omit all its measurements together.
+
+        Returns
+        -------
+        HuberAdjustment
+            New fit in retained row order. Compare its parameters with
+            the full fit in the same datum. All weights are recomputed.
+
+        Raises
+        ------
+        ValueError
+            If the group is absent, no data remain or rank is lost.
+        ConvergenceError
+            If the reduced fit fails to converge.
+        """
+        p = self._problem
+        if not _valid_label(group) or group not in self.groups or len(self.groups) == 1:
+            raise ValueError("Select one group and retain at least one other")
+        omitted = self.groups.index(group)
+        keep = p.index != omitted
+        c = p.covariance
+        return adjust_huber(
+            p.design[keep],
+            p.observations[keep],
+            c[keep] if c.ndim == 1 else c[np.ix_(keep, keep)],
+            groups=[self.groups[i] for i in p.index[keep]],
+            shared=p.shared[keep] if p.shared.shape[1] else None,
+            cutoff=np.delete(p.cutoff, omitted),
+            column_scales=p.column_scales,
+            max_iterations=p.max_iterations,
+            rtol=p.rtol,
+            rcond=p.rcond,
+        )
 
 
 def adjust_huber(
@@ -232,7 +305,17 @@ def adjust_huber(
     if column_scales is not None:
         adjust_linear(a, y, c, rcond=rcond, column_scales=column_scales)
     problem = _Problem(
-        a.copy(), y.copy(), c.copy(), lower, effects, index, limits, rcond
+        a.copy(),
+        y.copy(),
+        c.copy(),
+        lower,
+        effects,
+        index,
+        limits,
+        rcond,
+        None if column_scales is None else np.array(column_scales, copy=True),
+        rtol,
+        max_iterations,
     )
     matrix = problem.system()
     k = effects.shape[1]
