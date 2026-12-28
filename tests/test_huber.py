@@ -109,3 +109,84 @@ def test_preserve_independence_and_rank():
         adjust_huber(a, y, c)
     with pytest.raises(RankError):
         adjust_huber(np.ones((4, 2)), y, np.ones(4))
+
+
+def test_sensitivity_of_grouped_fit_with_shared_error():
+    a, y, c, f = shared_case()
+    options = dict(shared=f, groups=list("aabc"), cutoff=1, rtol=1e-12)
+    fit = adjust_huber(a, y, c, **options)
+    local = fit.sensitivity()
+
+    # For (3,4), dψ/du = [[16,-12],[-12,9]] / 125. Eliminating z
+    # from the two score equations gives the following rational gains.
+    # Allow for the iterative solution and the subsequent elimination.
+    assert_allclose(
+        local.gain, [[-12 / 275, 9 / 275, 674 / 825, 32 / 165]], atol=1e-11, rtol=0
+    )
+    assert_allclose(local.covariance, [[7306 / 9075]], atol=1e-11, rtol=0)
+    assert_allclose(
+        local.design_gain(0),
+        [[974 / 1375, 2021 / 4125, -6403 / 1375, -6359 / 4125]],
+        atol=2e-11,
+        rtol=0,
+    )
+
+    # Check both derivatives in a different basis, including a
+    # non-diagonal group. Centred differences balance O(h²) truncation
+    # against the iteration error divided by h.
+    t = np.eye(4)
+    t[:2, :2] = [[1, 2], [3, 1]]
+    a, y, c = t @ a, t @ y, t @ c @ t.T
+    options["shared"] = t @ f
+    fit = adjust_huber(a, y, c, **options)
+    h = 1e-5
+    changes = h * np.eye(4)
+    plus, minus = fit.refit(y + changes), fit.refit(y - changes)
+    assert_allclose(
+        fit.sensitivity().gain, (plus - minus).T / (2 * h), rtol=0, atol=2e-7
+    )
+
+    def estimate(delta):
+        return adjust_huber(a + delta[:, None], y, c, **options).parameters
+
+    derivative = [(estimate(d) - estimate(-d)) / (2 * h) for d in changes]
+    assert_allclose(
+        fit.sensitivity().design_gain(0), np.array(derivative).T, rtol=0, atol=2e-7
+    )
+
+
+def test_refitting_across_cutoff():
+    fit = adjust_huber([[1]] * 5, [0] * 5, [1] * 5, cutoff=1)
+    draws = np.zeros((5, 5))
+    draws[:, -1] = [-4, -1, 0, 1, 4]
+    samples = fit.refit(draws)
+    # The mean applies inside the cutoff. Outside, four uncapped scores
+    # balance one unit score regardless of further increases in the fault.
+    assert_allclose(samples[:, 0], [-0.25, -0.2, 0, 0.2, 0.25], rtol=0, atol=1e-10)
+    assert_allclose(fit.sensitivity().gain, np.full((1, 5), 0.2), atol=1e-14, rtol=0)
+
+    clipped = adjust_huber([[1]] * 5, draws[-1], [1] * 5, cutoff=1)
+    assert clipped.weights[-1] > 0
+    assert_allclose(clipped.sensitivity().gain, [[0.25] * 4 + [0]], atol=1e-14, rtol=0)
+    with pytest.raises(ValueError):
+        fit.refit(draws[:, 1:])
+    for bad in [True, -1, 1, 0.5]:
+        with pytest.raises(ValueError):
+            fit.sensitivity().design_gain(bad)
+
+
+def test_undefined_sensitivity():
+    with pytest.raises(ValueError, match="cutoff"):
+        adjust_huber([[1]] * 3, [-1, 0, 1], [1] * 3, cutoff=1).sensitivity()
+    with pytest.raises(RankError):
+        adjust_huber([[1]] * 4, [0, 0, 3, 3], [1] * 4, cutoff=1).sensitivity()
+
+    # Both pairs have a constant score along the fitted direction.
+    with pytest.raises(RankError):
+        adjust_huber(
+            [[1]] * 4, [100, 100, 110, 110], [1.44] * 4, groups=list("aabb"), cutoff=1
+        ).sensitivity()
+
+    short = adjust_huber([[1]] * 4, [0] * 4, [1] * 4, max_iterations=1)
+    with pytest.raises(ConvergenceError):
+        short.refit([[0] * 4, [1, 1, 1, 9]])
