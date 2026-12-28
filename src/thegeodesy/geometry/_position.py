@@ -321,3 +321,44 @@ class Position:
         if h <= -a * (1 - f) ** 2:
             raise ValueError("Position outside the regular geodetic domain")
         return Geodetic(*self._inverse(phi, lam, h, _scales(ell, phi, h)))
+
+    def offset_normal(self, distance):
+        """Return a new position displaced along the outward ellipsoid normal.
+
+        Parameters
+        ----------
+        distance : Quantity or pint.Quantity
+            Signed scalar length, positive upwards. A zero nominal offset
+            still transmits uncertainty in the supplied distance.
+
+        Returns
+        -------
+        Position
+            Point in the same frame and epoch. The derivative of the
+            displacement along north and east equals the offset divided
+            by the respective radii of curvature at the origin.
+
+        Raises
+        ------
+        TypeError, ValueError
+            For an invalid distance, undefined geodetic coordinates or
+            a target outside the regular geodetic domain.
+        """
+        distance = _measurement(distance, u.m)
+        step = float(distance.nominal.magnitude)
+        if step == 0 and not distance.responses:
+            return self
+        lat, lon, h = (float(q.nominal.magnitude) for q in self.geodetic)
+        ell = self.ellipsoid
+        if h + step <= -ell._radius * (1 - ell.flattening) ** 2:
+            raise ValueError("Target outside the regular geodetic domain")
+        axes = _basis(lat, lon)
+        tangent = axes[:, :2]
+        radii = _scales(ell, lat, h)[:2]
+        derivative = (tangent * (step / radii)) @ tangent.T
+        change = propagate(
+            (step * axes[:, 2]) * u.m,
+            (distance, axes[:, 2:]),
+            (self.xyz, derivative),
+        )
+        return Position(self.xyz + change, ell, self.frame, self.epoch)
