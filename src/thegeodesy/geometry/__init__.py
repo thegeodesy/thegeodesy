@@ -1,6 +1,6 @@
 """Point coordinates and geometry within a reference frame."""
 
-from ._position import Ellipsoid, Geodetic, Position, Spherical
+from ._position import CurvatureRadii, Ellipsoid, Geodetic, Position, Spherical
 from ._support import (
     DirectedEndpoints,
     GridCell,
@@ -11,6 +11,7 @@ from ._support import (
 )
 
 __all__ = [
+    "CurvatureRadii",
     "DirectedEndpoints",
     "Ellipsoid",
     "Geodetic",
