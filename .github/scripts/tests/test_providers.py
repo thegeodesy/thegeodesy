@@ -90,7 +90,7 @@ def test_frames_discovery_only():
         "20-C04",
         "JTRF2020-SINEX",
     }
-    for key in keys:
+    for key in keys - {"ILRS"}:
         with patch.object(
             providers, "_transfer", return_value=providers._DISCOVERY[key][-1]
         ):
@@ -193,3 +193,28 @@ def test_sinex_lower_triangle_requires_every_coordinate_once():
     ):
         with pytest.raises(ValueError):
             providers._covariance(solution(rows), order=2)
+
+
+def test_ign_solution_identity_and_completeness():
+    import pytest
+
+    header = b"%=SNX 2.02 IGN\n+SOLUTION/ESTIMATE\n"
+    xyz = b"1 STAX 7894 A\n2 STAY 7894 A\n3 STAZ 7894 A\n"
+    sample = header + xyz * 374 + b"-SOLUTION/ESTIMATE\n%ENDSNX\n"
+    with patch.object(providers, "_transfer", return_value=sample):
+        assert providers.probe("ILRS", "daily")["metrics"]["parameters"] == 1122
+    for invalid in (
+        sample[:-10],
+        sample.replace(b"7894", b"1234"),
+        sample.replace(xyz, b"", 1),
+    ):
+        with (
+            patch.object(providers, "_transfer", return_value=invalid),
+            pytest.raises(RuntimeError),
+        ):
+            providers.probe("ILRS", "daily")
+    with (
+        patch.object(providers, "_transfer", return_value=b"ITRF2020 is closed"),
+        pytest.raises(RuntimeError),
+    ):
+        providers.probe("ITRF2020", "daily")

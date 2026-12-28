@@ -50,10 +50,10 @@ _DISCOVERY = {
         b"EPN",
     ),
     "ILRS": (
-        "ILRS",
-        "ITRF2020 contribution",
-        "https://itrf.ign.fr/docs/solutions/itrf2020/The_ILRS_contribution_to_ITRF2020_description_2022.09.23.pdf",
-        b"%PDF-",
+        "IGN",
+        "ITRF2020 ILRS terrestrial solution",
+        "https://itrf.ign.fr/pub/itrf2020/ITRF2020-ILRS-TRF.SSC",
+        b"%=SNX 2.02 IGN",
     ),
     "IVS": (
         "IVS",
@@ -70,8 +70,8 @@ _DISCOVERY = {
     "ITRF2020": (
         "IGN",
         "ITRF2020",
-        "https://itrf.ign.fr/en/solutions/ITRF2020",
-        b"ITRF2020",
+        "https://itrf.ign.fr/pub/itrf2020/",
+        b'href="ITRF2020-TRF.SNX.gz"',
     ),
     "DTRF2020": (
         "DGFI",
@@ -139,7 +139,10 @@ class _FixedEndpoint(HTTPRedirectHandler):
 
 def _transfer(source, sample):
     limit = source["budget"]
-    headers = {"Accept-Encoding": "identity"}
+    headers = {
+        "Accept-Encoding": "identity",
+        "User-Agent": "thegeodesy source monitor/1.0 (+https://github.com/thegeodesy/thegeodesy)",
+    }
     if sample:
         limit = min(limit, 256 * 1024)
         headers["Range"] = f"bytes=0-{limit - 1}"
@@ -303,6 +306,26 @@ def probe(key, mode):
         marker = _DISCOVERY[key][-1]
         if marker.lower() not in raw.lower():
             raise RuntimeError("Solution reference missing")
+        if key == "ILRS":
+            # The IGN archive publishes this as SSC with SINEX records.
+            # Reject other techniques and truncated coordinate blocks.
+            if not raw.startswith(marker) or not raw.rstrip().endswith(b"%ENDSNX"):
+                raise RuntimeError("Incomplete ILRS solution")
+            estimates = raw.partition(b"+SOLUTION/ESTIMATE")[2]
+            rows, end, _ = estimates.partition(b"-SOLUTION/ESTIMATE")
+            fields = [
+                line.split()
+                for line in rows.splitlines()
+                if line.strip() and not line.startswith(b"*")
+            ]
+            if (
+                not end
+                or len(fields) != 1122
+                or [r[1:4] for r in fields[:3]]
+                != [[axis, b"7894", b"A"] for axis in (b"STAX", b"STAY", b"STAZ")]
+            ):
+                raise RuntimeError("Unexpected ILRS coordinate inventory")
+            metrics["parameters"] = len(fields)
         metrics["discovery_only"] = True
     elif key == _JPL:
         if sample:
