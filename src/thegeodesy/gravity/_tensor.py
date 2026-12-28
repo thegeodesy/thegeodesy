@@ -4,6 +4,7 @@ import numpy as np
 
 from thegeodesy.metrology import u
 from thegeodesy.numerics._legendre import _east, _north, _rows
+from thegeodesy.numerics._synthesis import _longitude_factors
 
 from ._harmonics import _coordinates, _parameters, _points, _powers
 from ._normal import _latitude, _values
@@ -11,7 +12,7 @@ from ._normal import _latitude, _values
 
 def _frame(phi, lam):
     s, c = np.sin(phi), np.where(abs(phi) == np.pi / 2, 0.0, np.cos(phi))
-    x, y = np.cos(lam), np.sin(lam)
+    x, y = _longitude_factors(lam)
     axes = ((c * x, c * y, s), (-s * x, -s * y, c), (-y, x, np.zeros_like(phi)))
     return np.moveaxis(np.array(axes), (0, 1), (-2, -1))
 
@@ -45,8 +46,7 @@ def spherical_frame(latitude, longitude):
 
 
 def _tensor(coefficients, lat, lon, weights):
-    angle = lon[:, None] * np.arange(coefficients.degree + 1)
-    cos, sin = np.cos(angle), np.sin(angle)
+    cos, sin = _longitude_factors(lon[:, None], np.arange(coefficients.degree + 1))
     previous = np.empty((len(lat), 0))
     totals = np.empty((5, len(lat), coefficients.degree + 1))
     start = 0

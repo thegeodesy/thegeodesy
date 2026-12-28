@@ -23,6 +23,23 @@ def _sites(latitude, longitude):
     return np.broadcast_arrays(phi, lam)
 
 
+def _longitude_factors(lam, order=1):
+    angles = lam * order
+    if not np.all(np.isfinite(angles)):
+        raise FloatingPointError("Longitude multiples exceed floating-point range")
+    cosine, sine = np.cos(angles), np.sin(angles)
+    # At the Cartesian axes an exactly transverse coefficient error has
+    # zero radial response. Avoid sin(pi) residuals for every order.
+    # Test exact quadrants in the conventional longitude range only.
+    q = np.rint(lam / (np.pi / 2))
+    axis = (abs(q) <= 4) & (lam == q * (np.pi / 2))
+    if np.any(axis):
+        quadrant = (np.where(axis, q, 0).astype(int) * order) % 4
+        cosine = np.where(axis, np.array([1.0, 0.0, -1.0, 0.0])[quadrant], cosine)
+        sine = np.where(axis, np.array([0.0, 1.0, 0.0, -1.0])[quadrant], sine)
+    return cosine, sine
+
+
 def _blocks(degree, phi, lam, weights, block_size):
     block_size = _degree(block_size)
     if not block_size:
@@ -35,9 +52,7 @@ def _blocks(degree, phi, lam, weights, block_size):
             raise ValueError("Expected degree weights for all sites or one per site")
     for start in range(0, phi.size, block_size):
         part = slice(start, start + block_size)
-        angles = lam.flat[part][:, None] * m
-        if not np.all(np.isfinite(angles)):
-            raise FloatingPointError("Longitude multiples exceed floating-point range")
+        cos, sin = _longitude_factors(lam.flat[part][:, None], m)
         block = None
         if weights is not None:
             if weights.ndim == 1:
@@ -45,14 +60,14 @@ def _blocks(degree, phi, lam, weights, block_size):
             else:
                 # A reshape of a transposed batch can copy the entire input.
                 indices = np.unravel_index(
-                    np.arange(start, start + len(angles)), phi.shape
+                    np.arange(start, start + len(cos)), phi.shape
                 )
                 block = _real(weights[indices])
         yield (
             part,
             phi.flat[part],
-            np.cos(angles),
-            np.sin(angles),
+            cos,
+            sin,
             block,
         )
 

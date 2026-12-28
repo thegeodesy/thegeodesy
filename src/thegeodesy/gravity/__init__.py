@@ -11,6 +11,12 @@ from ._normal import (
     zonal_potential,
 )
 from ._observations import GravityObservables, harmonic_observables
+from ._sampling import (
+    HarmonicEvaluation,
+    HarmonicSamples,
+    evaluate_harmonics,
+    sample_harmonics,
+)
 from ._simple import RadialGravity, centrifugal, monopole, radial_gravity
 from ._tensor import harmonic_tensor, spherical_frame
 
@@ -20,12 +26,15 @@ __all__ = [
     "PZ90",
     "WGS84",
     "GravityObservables",
+    "HarmonicEvaluation",
     "HarmonicField",
+    "HarmonicSamples",
     "LevelEllipsoid",
     "NormalField",
     "RadialGravity",
     "centrifugal",
     "clairaut_gravity",
+    "evaluate_harmonics",
     "harmonic_field",
     "harmonic_observables",
     "harmonic_tensor",
@@ -34,6 +43,7 @@ __all__ = [
     "normal_gravity",
     "radial_factors",
     "radial_gravity",
+    "sample_harmonics",
     "spherical_frame",
     "surface_gravity",
     "vertical_gradient",
