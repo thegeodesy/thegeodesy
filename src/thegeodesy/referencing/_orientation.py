@@ -185,6 +185,8 @@ class EarthOrientation:
     def check_coverage(self, epochs, *, previous_day=False):
         """Require both bracketing UTC midnights and optionally the preceding day."""
         dates = _utc_day(epochs)
+        if epochs.leap_seconds_sha256 != self.leap_seconds_sha256:
+            raise ValueError("UTC table differs between epochs and grid")
         start = int(bool(previous_day))
         if np.any(dates < self.mjd[start]) or np.any(dates >= self.mjd[-1]):
             info = self.metadata
