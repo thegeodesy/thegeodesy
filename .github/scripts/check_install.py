@@ -13,9 +13,14 @@ from thegeodesy import u
 from thegeodesy.data import DatasetFile, ObservationVector
 from thegeodesy.data.records import load_record, save_record
 from thegeodesy.data.spatial import LocatedObservations
+from thegeodesy.data.stations import StationTable, export_stations, restore_stations
 from thegeodesy.geometry import Ellipsoid, Position, Site
+from thegeodesy.gravity import GRS80, normal_gravity, vertical_gradient
 from thegeodesy.metrology import Quantity, QuantityState, SourceRegistry
 from thegeodesy.referencing import Epoch, Interval, epoch_record, restore_epoch
+from thegeodesy.referencing.heights import Height, VerticalReference
+from thegeodesy.referencing.operations import transform
+from thegeodesy.referencing.stations import LocalTie
 
 root = Path(__file__).resolve().parents[2]
 assert not Path(thegeodesy.__file__).is_relative_to(root / "src")
@@ -90,3 +95,40 @@ with TemporaryDirectory() as folder:
     else:
         (moved / entry.filename).write_bytes(data)
     assert entry.verify(moved).read_bytes() == data
+
+
+# Offline projection, dated mark exchange and gravity from an installed package.
+longitude, latitude = -105 * u.deg, 38 * u.deg
+projected = transform(longitude, latitude, source=4326, target=32613, epoch=utc)
+np.testing.assert_allclose(projected.x.nominal.m_as(u.m), 500000, rtol=0, atol=1e-8)
+height = Height(
+    Quantity(6 * u.km, uncertainty=1 * u.cm),
+    VerticalReference("ellipsoidal", "survey", "tide-free"),
+)
+point = Position.from_geodetic(
+    latitude,
+    longitude,
+    height.values,
+    ellipsoid=GRS80.surface,
+    frame="survey",
+    epoch=utc,
+)
+site = Site("001", point)
+tie = LocalTie("001", "002", [0, 0, 1] * u.m, GRS80.surface, "survey", utc, "test")
+text, companion = export_stations(
+    StationTable([site, tie.apply(site)], {site.id: height}, [tie])
+)
+table = restore_stations(text, companion)
+assert table.ties[0].end == "002"
+value = normal_gravity(latitude, ellipsoidal_height=table.heights["001"].values)
+np.testing.assert_allclose(
+    value.nominal.m_as(u.m / u.s**2), 9.781438915074778, rtol=0, atol=2e-14
+)
+np.testing.assert_allclose(
+    value.uncertainty.std.m_as(u.uGal), 3.077438940954759, rtol=4e-15
+)
+np.testing.assert_allclose(
+    vertical_gradient(latitude, ellipsoidal_height=6 * u.km).m_as(u.s**-2),
+    -3.077438940954759e-6,
+    rtol=4e-15,
+)
