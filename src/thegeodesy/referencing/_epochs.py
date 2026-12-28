@@ -4,7 +4,14 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ._clock import ClockConversion, _calendar, _convert, _labels, _validate_scale
+from ._clock import (
+    ClockConversion,
+    _calendar,
+    _convert,
+    _labels,
+    _leap_digest,
+    _validate_scale,
+)
 
 _DAY_NS = 86_400_000_000_000
 _MJD_ORIGIN = 2_400_000.5
@@ -133,9 +140,12 @@ class Epoch:
     precision: int = field(default=9, kw_only=True)
 
     history: tuple[ClockConversion, ...] = field(default=(), kw_only=True)
+    leap_seconds_sha256: str | None = field(init=False, repr=False)
 
     def __post_init__(self):
         _validate_scale(self.scale)
+        digest = _leap_digest() if self.scale == "utc" else None
+        object.__setattr__(self, "leap_seconds_sha256", digest)
         if not isinstance(self.history, tuple) or any(
             not isinstance(step, ClockConversion) for step in self.history
         ):
@@ -213,10 +223,12 @@ class Epoch:
 
     def isoformat(self):
         """Return ISO calendar labels in this scale at the display precision."""
+        self._check_clock()
         return _labels(self.scale, self.jd1, self.jd2, self.precision)
 
     def to_datetime64(self):
         """Return datetime64[ns] values, rejecting leap seconds and overflow."""
+        self._check_clock()
         labels = np.asarray(_labels(self.scale, self.jd1, self.jd2, 9))
         if np.any(np.char.find(labels, ":60.") >= 0):
             raise ValueError("datetime64 cannot represent a leap second")
@@ -261,6 +273,7 @@ class Epoch:
         '2017-01-01T00:00:36.000'
         """
         _validate_scale(scale)
+        self._check_clock()
         if self.scale == scale:
             return self
         first, second, step = _convert(self.scale, scale, self.jd1, self.jd2)
@@ -290,7 +303,12 @@ class Epoch:
         """Shape of the epoch array, or an empty tuple for a scalar."""
         return self.jd1.shape
 
+    def _check_clock(self):
+        if self.scale == "utc" and self.leap_seconds_sha256 != _leap_digest():
+            raise ValueError("UTC table changed since epoch construction")
+
     def __getitem__(self, index):
+        self._check_clock()
         return Epoch(
             self.jd1[index],
             self.jd2[index],
@@ -304,6 +322,8 @@ class Epoch:
             raise TypeError("Expected another epoch")
         if self.scale != other.scale:
             raise ValueError("Epoch scales differ")
+        if self.leap_seconds_sha256 != other.leap_seconds_sha256:
+            raise ValueError("UTC tables differ")
         return self.jd1 - other.jd1, self.jd2 - other.jd2
 
     def __lt__(self, other):
