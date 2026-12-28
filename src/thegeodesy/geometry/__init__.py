@@ -1,6 +1,7 @@
 """Point coordinates and geometry within a reference frame."""
 
 from ._confocal import Confocal, ConfocalMetric
+from ._local import LocalFrame
 from ._position import CurvatureRadii, Ellipsoid, Geodetic, Position, Spherical
 from ._support import (
     DirectedEndpoints,
@@ -27,6 +28,7 @@ __all__ = [
     "Geodetic",
     "GridCell",
     "Line",
+    "LocalFrame",
     "Position",
     "Site",
     "Spherical",
