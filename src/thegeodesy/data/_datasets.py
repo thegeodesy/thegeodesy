@@ -8,16 +8,19 @@ from hashlib import file_digest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unicodedata import normalize
-from urllib.parse import urlsplit
+
+from ._retrieval import (
+    _bounded,
+    _pooch,
+    _retrieve,
+    _text,
+    _validate_digest,
+    _validate_url,
+)
 
 
-def _text(value):
-    return (
-        isinstance(value, str)
-        and bool(value)
-        and value.strip() == value
-        and value.isprintable()
-    )
+class TransferError(OSError):
+    """A download or its digest verification failed during staging."""
 
 
 def _relative(name):
@@ -89,24 +92,9 @@ class DatasetFile:
         _relative(self.filename)
         if type(self.size) is not int or self.size < 0:
             raise ValueError("Expected a nonnegative byte count")
-        if not isinstance(self.sha256, str) or not re.fullmatch(
-            "[a-f0-9]{64}", self.sha256
-        ):
-            raise ValueError("Expected a SHA-256 digest")
+        _validate_digest(self.sha256)
         if self.url is not None:
-            if not _text(self.url):
-                raise ValueError("Expected a public HTTPS source")
-            parts = urlsplit(self.url)
-            if (
-                parts.scheme != "https"
-                or not parts.hostname
-                or parts.username is not None
-                or parts.password is not None
-                or parts.port == 0
-                or parts.fragment
-                or any(c.isspace() for c in self.url)
-            ):
-                raise ValueError("Expected a public HTTPS source without credentials")
+            _validate_url(self.url)
 
     def _path(self, root):
         path = Path(root).resolve()
@@ -136,7 +124,17 @@ class DatasetFile:
         """
         return self._check(self._path(root))
 
-    def fetch(self, root, *, downloader=None):
+    def verify_path(self, path):
+        """Check an explicitly supplied local file independently of its name.
+
+        Resolve links to existing files, then return the verified absolute
+        target path. Missing files raise FileNotFoundError. A size or SHA-256
+        mismatch raises ValueError. Use verify(root) for managed cache paths,
+        where symbolic links are prohibited.
+        """
+        return self._check(Path(path).resolve(strict=True))
+
+    def fetch(self, root, *, downloader=None, progress=False):
         """Fetch a missing input explicitly and return its verified local Path.
 
         Parameters
@@ -146,7 +144,10 @@ class DatasetFile:
             A mismatched existing file is never replaced.
         downloader : callable, optional
             Pooch transport accepting URL, output path and Pooch instance.
-            By default use Pooch's HTTPS downloader.
+            By default use the shared HTTPS downloader.
+        progress : bool, optional
+            Show transfer progress with the default downloader. Requires
+            tqdm. A custom downloader controls its own progress display.
 
         Returns
         -------
@@ -158,37 +159,37 @@ class DatasetFile:
         ------
         ImportError
             If a download is required and the fetch extra is absent.
+        TransferError
+            Download or staged digest verification failed. Interrupted
+            transfers are discarded. The original cause is retained.
         ValueError, OSError
-            For local-only entries, failed integrity checks or transfer
-            and filesystem errors. An interrupted transfer is discarded.
+            Local-only entries, file mismatches and filesystem errors.
         """
         path = self._path(root)
         if path.exists():
             return self._check(path)
         if self.url is None:
             raise ValueError(f"{self.id}: supply {self.filename} locally")
-        try:
-            import pooch
-        except ImportError as exc:
-            raise ImportError(
-                f"{self.id}: install thegeodesy[fetch] for downloads"
-            ) from exc
-
+        _pooch()
+        if downloader is None:
+            downloader = _bounded(
+                self.size, exact=True, redirects=True, progress=progress
+            )
         path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=path.parent) as staging:
+            # Fail before transferring large archives on incompatible volumes.
+            probe = Path(staging) / "probe"
+            probe.touch()
             try:
-                pooch.retrieve(
-                    url=self.url,
-                    known_hash="sha256:" + self.sha256,
-                    path=staging,
-                    fname="payload",
-                    downloader=downloader,
-                )
+                os.link(probe, Path(staging) / "link")
+            except OSError as exc:
+                raise OSError("Select a writable cache supporting hard links") from exc
+            try:
+                payload = _retrieve(self.url, staging, self.sha256, downloader)
             except Exception as exc:
-                raise OSError(f"{self.id}: transfer or verification failed") from exc
-            payload = Path(staging) / "payload"
-            if payload.is_symlink():
-                raise ValueError(f"{self.id}: expected downloaded bytes")
+                raise TransferError(
+                    f"{self.id}: transfer or verification failed"
+                ) from exc
             self._check(payload)
             try:
                 os.link(payload, self._path(root))
