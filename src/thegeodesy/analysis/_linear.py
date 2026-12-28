@@ -42,11 +42,19 @@ class LinearAdjustment:
         gain separately if the input covariance only defines fit weights.
     residuals, weighted_residuals : ndarray of shape (n,)
         Observed minus fitted values in observation order and the result
-        of applying the precision matrix to those residuals.
+        of applying the precision matrix to those residuals. For a singular
+        covariance the precision acts only on the stochastic subspace
+        after conversion to correlation units.
     chi_square : float
         Squared norm of the whitened residuals, dimensionless.
     rank, degrees_of_freedom : int
-        Number of identifiable parameters and residual degrees of freedom.
+        Number of identifiable parameters (including exact constraints)
+        and stochastic residual degrees of freedom.
+    null_space : ndarray of shape (p, p - rank)
+        Orthonormal parameter directions left undetermined. In a free
+        network use ``contrast`` to check estimability before reporting
+        results. The representative solution has minimum Euclidean norm
+        in the supplied parameter units.
     """
 
     parameters: np.ndarray
@@ -57,6 +65,39 @@ class LinearAdjustment:
     chi_square: float
     rank: int
     degrees_of_freedom: int
+    null_space: np.ndarray
+
+    def contrast(self, coefficients):
+        """Return the estimate and formal variance of an identifiable contrast.
+
+        Parameters
+        ----------
+        coefficients : array_like of shape (p,)
+            Linear weights in target units per unit of each parameter.
+
+        Returns
+        -------
+        estimate, variance : float
+            Contrast in target units and its variance in squared units.
+
+        Raises
+        ------
+        TypeError, ValueError
+            For invalid coefficients or dependence on an unspecified datum.
+        """
+        weights = _array(coefficients, "contrast", (1,))
+        if weights.shape != self.parameters.shape:
+            raise ValueError("Supply one weight per parameter")
+        # Allow backward error in the orthonormal basis. A coefficient
+        # with exactly zero projection cannot mask another free direction.
+        scale = np.max(abs(weights))
+        scaled = weights / scale if scale else weights
+        bound = 32 * _EPS * len(weights) * (abs(scaled) @ (self.null_space != 0))
+        if np.any(abs(scaled @ self.null_space) > bound):
+            raise ValueError("Contrast is not estimable with this datum")
+        return float(weights @ self.parameters), float(
+            weights @ self.covariance @ weights
+        )
 
 
 def _check_values(value):
@@ -102,15 +143,20 @@ def _cholesky(c):
     if c.ndim == 1:
         return std
 
-    corr = c / std[:, None] / std
-    if not np.isfinite(corr).all() or np.max(abs(corr - corr.T)) > 8 * len(c) * _EPS:
-        raise ValueError("Expected symmetric observation covariance")
+    corr = _correlation(c, std)
     spectrum = np.linalg.eigvalsh(corr)
     if spectrum[0] <= len(c) * _EPS * spectrum[-1]:
         raise ValueError(
             "Singular covariance. Expected positive definite observation covariance"
         )
     return std[:, None] * np.linalg.cholesky(corr)
+
+
+def _correlation(c, std):
+    corr = c / std[:, None] / std
+    if not np.isfinite(corr).all() or np.max(abs(corr - corr.T)) > 8 * len(c) * _EPS:
+        raise ValueError("Expected symmetric observation covariance")
+    return corr
 
 
 def _whiten(lower, values, *, transpose=False):
@@ -129,22 +175,42 @@ def _decompose(design, scales, rcond):
     return left, singular, right
 
 
-def adjust_linear(design, observations, covariance, *, rcond=None, column_scales=None):
+def _column_norms(white):
+    with np.errstate(over="ignore", under="ignore"):
+        norms = np.linalg.norm(white, axis=0)
+    if not np.isfinite(norms).all() or np.any(norms == 0):
+        norms = np.hypot.reduce(white, axis=0)
+    norms[norms == 0] = 1
+    return norms
+
+
+def adjust_linear(
+    design,
+    observations,
+    covariance,
+    *,
+    rcond=None,
+    column_scales=None,
+    constraints=None,
+    allow_singular=False,
+    allow_rank_deficient=False,
+):
     """Estimate parameters of a linear model with fixed observation covariance.
 
     Parameters
     ----------
     design : array_like of shape (n, p)
-        Full column rank matrix A. Entry (i, j) is in observation i's
+        Design matrix A. Entry (i, j) is in observation i's
         units per unit of parameter j. Supply finite real magnitudes
         throughout, converting physical quantities before calling.
     observations : array_like of shape (n,)
         Measured values y in row order. Subtract any known offsets first.
         Centre large common levels to preserve small residuals.
     covariance : array_like of shape (n, n) or (n,)
-        Positive definite observation covariance C in product units, or
+        Observation covariance C in product units, or
         independent variances in squared units. The vector form avoids
-        allocating a square observation matrix.
+        allocating a square observation matrix in the default solve.
+        Positive definite unless explicitly allowing singular covariance.
     rcond : float, optional
         Relative rank tolerance between zero and one, default
         max(n, p) times float64 machine epsilon. Retain singular values
@@ -154,7 +220,19 @@ def adjust_linear(design, observations, covariance, *, rcond=None, column_scales
         Positive divisors for an additional rank check before whitening.
         Use norms of the uncancelled responses when a differenced column
         may contain only roundoff. By default only check the whitened
-        design, scaling each column to unit norm.
+        design, scaling each column to unit norm. The optional check
+        requires full geometric rank even with constraints.
+    constraints : tuple of array_like, optional
+        Exact parameter equations (H, d) of shapes (k, p) and (k,).
+        Each row of H x = d must have compatible units. Consistent
+        dependent constraints are permitted.
+    allow_singular : bool, default False
+        Accept positive semidefinite covariance. Zero-variance combinations
+        of observations become exact equations, including closure of
+        redundant differences. This does not fix a missing datum.
+    allow_rank_deficient : bool, default False
+        Allow unidentifiable parameters and retain the datum null space.
+        Both options and exact constraints use a dense eigendecomposition.
 
     Returns
     -------
@@ -168,7 +246,8 @@ def adjust_linear(design, observations, covariance, *, rcond=None, column_scales
     FloatingPointError
         If the solution overflows. Centre the observations or change units.
     RankError
-        If either rank check fails.
+        If the optional geometric check fails, or the constrained design
+        lacks rank and a free solution was not requested.
 
     Notes
     -----
@@ -179,11 +258,28 @@ def adjust_linear(design, observations, covariance, *, rcond=None, column_scales
     must have smallest eigenvalue above n times machine epsilon times
     its largest eigenvalue.
 
+    In the constrained solve write C = L Lᵀ using only positive modes.
+    Stack the observations and exact equations as M x + E z = b, with
+    M = [A; H], E = [L; 0] and b = [y; d], scaling the rows to remove
+    units. Minimise zᵀz [2]_. For N spanning the left null space of M,
+    solve Nᵀ E z = Nᵀ b for the minimum-norm z, then recover x from
+    M x = b - E z. Verify closure of every row. The residual degrees of
+    freedom are the rank of Nᵀ E. This keeps exact observation relations
+    separate from missing parameter information. In this dense solve
+    projected source singular values up to max(rcond, sqrt(m times
+    machine epsilon)) times the Frobenius norm of E are treated as
+    zero, since the projected variance is then at the input covariance
+    rounding scale. Here m is the number of stacked rows.
+
     References
     ----------
     .. [1] Snow, K. (2026). Adjustment Computations, Ohio State University,
        section 3.8, table 3.9.
        https://earthsciences.osu.edu/sites/default/files/2026-01/Adjustment_Computations_2026-01-05.pdf
+
+    .. [2] Anderson, E. et al. (1999). LAPACK Users' Guide, 3rd ed.,
+       SIAM, Generalized Linear Least Squares (LSE and GLM) Problems.
+       https://netlib.org/lapack/lug/node28.html
 
     Examples
     --------
@@ -193,22 +289,39 @@ def adjust_linear(design, observations, covariance, *, rcond=None, column_scales
     [4.0]
     >>> fit.gain.round(6).tolist()
     [[0.25, 0.75]]
+
+    >>> free = adjust_linear([[-1, 1]], [3], [4], allow_rank_deficient=True)
+    >>> estimate, variance = free.contrast([-1, 1])
+    >>> round(estimate, 6), round(variance, 6)
+    (3.0, 4.0)
     """
     a, y, c, rcond = _inputs(design, observations, covariance, rcond)
     n, p = a.shape
-    lower = _cholesky(c)
     if column_scales is not None:
         scales = _array(column_scales, "column scales", (1,))
         if scales.shape != (p,):
             raise ValueError("Supply one scale per design column")
         _decompose(a, scales, rcond)
 
+    if not all(
+        isinstance(flag, bool) for flag in (allow_singular, allow_rank_deficient)
+    ):
+        raise TypeError("Rank and covariance options must be Boolean")
+    if constraints is not None or allow_singular or allow_rank_deficient:
+        from ._constraints import constrained
+
+        if constraints is not None and (
+            not isinstance(constraints, tuple) or len(constraints) != 2
+        ):
+            raise ValueError("Supply constraints as (matrix, values)")
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            return constrained(
+                a, y, c, constraints, allow_singular, allow_rank_deficient, rcond
+            )
+
+    lower = _cholesky(c)
     white = _whiten(lower, a)
-    with np.errstate(over="ignore", under="ignore"):
-        norms = np.linalg.norm(white, axis=0)
-    if not np.isfinite(norms).all() or np.any(norms == 0):
-        norms = np.hypot.reduce(white, axis=0)
-    norms[norms == 0] = 1
+    norms = _column_norms(white)
     left, singular, right = _decompose(white, norms, rcond)
     inverse = ((right.T / singular) @ left.T) / norms[:, None]
     gain = _whiten(lower, inverse.T, transpose=True).T
@@ -235,4 +348,5 @@ def adjust_linear(design, observations, covariance, *, rcond=None, column_scales
         cost,
         p,
         n - p,
+        np.empty((p, 0)),
     )
