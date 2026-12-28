@@ -9,6 +9,7 @@ from ._geodesic import (
     spherical_distance,
 )
 from ._local import LocalFrame
+from ._path import GeodesicPath, PathSamples
 from ._position import CurvatureRadii, Ellipsoid, Geodetic, Position, Spherical
 from ._support import (
     DirectedEndpoints,
@@ -34,10 +35,12 @@ __all__ = [
     "Ellipsoid",
     "GeodesicDirect",
     "GeodesicInverse",
+    "GeodesicPath",
     "Geodetic",
     "GridCell",
     "Line",
     "LocalFrame",
+    "PathSamples",
     "Position",
     "Site",
     "Spherical",
