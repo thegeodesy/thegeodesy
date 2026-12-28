@@ -10,15 +10,20 @@ import numpy as np
 
 import thegeodesy
 from thegeodesy import u
+from thegeodesy.analysis import ObservationOperator, ObservationRow
 from thegeodesy.data import DatasetFile, ObservationVector
 from thegeodesy.data.records import load_record, save_record
 from thegeodesy.data.spatial import LocatedObservations
 from thegeodesy.data.stations import StationTable, export_stations, restore_stations
+from thegeodesy.earth import permanent_tide
+from thegeodesy.fields import FieldSites
 from thegeodesy.geometry import Ellipsoid, Position, Site
 from thegeodesy.gravity import (
     GRS80,
     harmonic_observables,
     normal_gravity,
+    prism_field,
+    sample_harmonics,
     vertical_gradient,
 )
 from thegeodesy.metrology import Quantity, QuantityState, SourceRegistry
@@ -65,6 +70,35 @@ control = harmonic_observables(
 np.testing.assert_allclose(control.y.nominal.m_as(u.m / u.s**2), [10.0], rtol=2e-15)
 
 utc = Epoch.from_iso("2016-12-31T23:59:60", scale="utc", precision=3)
+sphere = Ellipsoid("sphere", "Earth", 6400 * u.km, 0)
+points = FieldSites(
+    {
+        k: Site(k, Position(xyz * u.km, sphere, "F", utc))
+        for k, xyz in (("north", [0, 0, 6400]), ("east", [0, 6400, 0]))
+    }
+)
+sample = sample_harmonics(
+    series,
+    points,
+    body="Earth",
+    gm=4.096e14 * u.m**3 / u.s**2,
+    reference_radius=6400 * u.km,
+)
+np.testing.assert_allclose(
+    sample.field.gradient.components[1].values.nominal.magnitude, [10, -30], rtol=2e-15
+)
+tide = permanent_tide(points)
+op = ObservationOperator(
+    points.ids, {"change": ObservationRow("difference", points.ids, (-1, 1))}
+)
+assert op.apply(tide.samples.rows).values.nominal.magnitude[0] > 0
+prism = prism_field(
+    [-1, 1, -1, 1, -1, 1] * u.m, [1, 1, 3] * u.m, density=2.67 * u.g / u.cm**3
+)
+assert (
+    prism.acceleration.magnitude[2] < 0 and np.isfinite(prism.hessian.magnitude).all()
+)
+
 restored = restore_epoch(epoch_record(utc.to_scale("tt")))
 assert restored.isoformat() == "2017-01-01T00:01:08.184"
 assert (
