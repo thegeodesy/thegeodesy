@@ -11,6 +11,7 @@ from ._normal import (
     zonal_potential,
 )
 from ._observations import GravityObservables, harmonic_observables
+from ._prism import PrismField, prism_field
 from ._sampling import (
     HarmonicEvaluation,
     HarmonicSamples,
@@ -31,6 +32,7 @@ __all__ = [
     "HarmonicSamples",
     "LevelEllipsoid",
     "NormalField",
+    "PrismField",
     "RadialGravity",
     "centrifugal",
     "clairaut_gravity",
@@ -41,6 +43,7 @@ __all__ = [
     "monopole",
     "normal_field",
     "normal_gravity",
+    "prism_field",
     "radial_factors",
     "radial_gravity",
     "sample_harmonics",
