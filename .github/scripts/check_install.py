@@ -15,8 +15,14 @@ from thegeodesy.data.records import load_record, save_record
 from thegeodesy.data.spatial import LocatedObservations
 from thegeodesy.data.stations import StationTable, export_stations, restore_stations
 from thegeodesy.geometry import Ellipsoid, Position, Site
-from thegeodesy.gravity import GRS80, normal_gravity, vertical_gradient
+from thegeodesy.gravity import (
+    GRS80,
+    harmonic_observables,
+    normal_gravity,
+    vertical_gradient,
+)
 from thegeodesy.metrology import Quantity, QuantityState, SourceRegistry
+from thegeodesy.numerics import Harmonics, analysis, gauss_legendre_grid, grid_synthesis
 from thegeodesy.referencing import Epoch, Interval, epoch_record, restore_epoch
 from thegeodesy.referencing.heights import Height, VerticalReference
 from thegeodesy.referencing.operations import transform
@@ -37,9 +43,26 @@ assert not installed.intersection(
         "harmonica",
         "choclo",
         "shtns",
+        "ducc0",
+        "numba",
     }
 )
 assert ("pandas" in installed) == ("--tables" in sys.argv)
+
+# Exercise both numerical and physical entry points without an accelerator.
+grid = gauss_legendre_grid(1, origin=0.2)
+series = Harmonics([1, 0, 0], [0, 0, 1 / np.sqrt(3)])
+values = grid_synthesis(series, grid.latitude, grid.longitude)
+restored_field = analysis(values, 1, grid.latitude, grid.longitude)
+np.testing.assert_allclose(restored_field.cosine, series.cosine, atol=5e-16, rtol=0)
+np.testing.assert_allclose(restored_field.sine, series.sine, atol=5e-16, rtol=0)
+control = harmonic_observables(
+    series,
+    [0, 0, 6400] * u.km,
+    gm=4.096e14 * u.m**3 / u.s**2,
+    reference_radius=6400 * u.km,
+)
+np.testing.assert_allclose(control.y.nominal.m_as(u.m / u.s**2), [10.0], rtol=2e-15)
 
 utc = Epoch.from_iso("2016-12-31T23:59:60", scale="utc", precision=3)
 restored = restore_epoch(epoch_record(utc.to_scale("tt")))
