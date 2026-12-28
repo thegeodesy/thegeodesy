@@ -6,7 +6,7 @@ import numpy as np
 from scipy.sparse import diags
 
 from thegeodesy.data import ObservationVector
-from thegeodesy.metrology import QuantityState, propagate
+from thegeodesy.metrology import Quantity, QuantityState, propagate
 
 from ._scalar import _check_rows
 from ._sites import FieldSites
@@ -165,6 +165,36 @@ def _same_measurement(a, b):
     return not any(np.any(e.data) for e in QuantityState.capture(a - b).effects)
 
 
+def _isotropic_part(diagonal):
+    """Extract a scalar multiple of I separately for each signed response."""
+    a, b, c = (q.nominal.magnitude for q in diagonal)
+    nominal = np.where((a == b) & (a == c), a, 0) * diagonal[0].nominal.units
+
+    first, second, third = (q.responses for q in diagonal)
+    shared = {}
+    for source, x in first.items():
+        if source not in second or source not in third:
+            continue
+        y, z = second[source], third[source]
+        if x.shape != y.shape or x.shape != z.shape:
+            raise ValueError("Incompatible source basis dimensions")
+
+        # Take the common signed part at each site and basis column.
+        # A zero or a sign change leaves no common part. Subtracting the
+        # smallest magnitude preserves even a one-ulp directional change.
+        low = x.minimum(y).minimum(z)
+        high = x.maximum(y).maximum(z)
+        anchor = low.maximum(0) + high.minimum(0)
+        # Within a factor of two the subtraction is exact in binary64.
+        # Leave widely separated coefficients alone so even an axis
+        # permutation preserves the original signed responses exactly.
+        largest = abs(low).maximum(abs(high))
+        distant = abs(anchor) < 0.5 * largest
+        shared[source] = anchor - anchor.multiply(distant)
+
+    return Quantity.from_responses(nominal, shared)
+
+
 def rotate(samples, matrix, *, frame):
     """Express vectors or tensors in another orthonormal basis.
 
@@ -186,7 +216,8 @@ def rotate(samples, matrix, *, frame):
     -------
     VectorSamples or TensorSamples
         Components and signed responses transformed as R v or R T Rᵀ.
-        Sites, epochs, masks and units remain unchanged.
+        Sites, epochs, masks and units remain unchanged. A common
+        diagonal response stays on the diagonal because R (a I) Rᵀ = a I.
 
     Raises
     ------
@@ -232,21 +263,24 @@ def rotate(samples, matrix, *, frame):
     r = np.broadcast_to(r, (n, 3, 3))
     rows = samples.components
     unit = rows[0].values.nominal.units
-    x = np.column_stack([row.values.nominal.magnitude for row in rows])
+    inputs = [row.values for row in rows]
     if isinstance(samples, TensorSamples):
         r = np.einsum("nik,njl->nijkl", r, r).reshape(n, 9, 9)
-        # R (a I) Rᵀ = a I exactly. A round-off residual would leak an
-        # unresolved common diagonal into all the mixed partials.
-        if all(_same_measurement(rows[0].values, rows[k].values) for k in (4, 8)):
-            r[:, :, [0, 4, 8]] = 0
-            r[:, [0, 4, 8], 0] = 1
+        # Rotate T - a I and restore a I exactly. Otherwise round-off in
+        # R Rᵀ can leave an unresolved source in a mixed component.
+        common = _isotropic_part(inputs[::4])
+        for k in (0, 4, 8):
+            inputs[k] = inputs[k] - common
+
+    x = np.column_stack([q.nominal.magnitude for q in inputs])
     y = np.einsum("nij,nj->ni", r, x)
     result = []
     for i, values in enumerate(y.T):
         paths = (
-            (row.values, diags(r[:, i, j]))
-            for j, row in enumerate(rows)
-            if r[:, i, j].any()
+            (q, diags(r[:, i, j])) for j, q in enumerate(inputs) if r[:, i, j].any()
         )
-        result.append(replace(rows[i], values=propagate(values * unit, *paths)))
+        rotated = propagate(values * unit, *paths)
+        if isinstance(samples, TensorSamples) and i in (0, 4, 8):
+            rotated = rotated + common
+        result.append(replace(rows[i], values=rotated))
     return replace(samples, components=tuple(result), frame=frame, _axes=axes)

@@ -7,7 +7,7 @@ from thegeodesy import u
 from thegeodesy.data import ObservationVector
 from thegeodesy.fields import FieldSites, TensorSamples, VectorSamples, combine, rotate
 from thegeodesy.geometry import Ellipsoid, Position, Site
-from thegeodesy.metrology import Quantity
+from thegeodesy.metrology import Quantity, Source
 from thegeodesy.referencing import Epoch
 
 
@@ -122,3 +122,65 @@ def test_frame_comparison_is_independent_of_summation_order(sites):
     for args in ((a, b, c), (a, c, b), (b, a, c)):
         with pytest.raises(ValueError, match="frame"):
             combine(*args)
+
+
+def test_common_diagonal_response_with_unequal_values(sites):
+    # In R (diag(2,3,4) + z I) Rᵀ, every mixed derivative is independent of z.
+    z = Quantity([0, 0] / u.s, name="offset")
+    zero = row(Quantity.exact([0, 0] / u.s))
+    parts = [zero] * 9
+    for i, value in zip((0, 4, 8), (2, 3, 4), strict=True):
+        parts[i] = row(z + value / u.s)
+
+    r = np.linalg.qr([[1, 3, 2], [2, 1, -3], [-2, 2, 1]])[0]
+    rotated = rotate(TensorSamples(sites, parts, "F"), r, frame="local")
+    expected = r @ np.diag([2, 3, 4]) @ r.T
+
+    for i, component in enumerate(rotated.components):
+        q = component.values
+        # A few binary64 products and sums with entries bounded by 4 s⁻¹.
+        np.testing.assert_allclose(
+            q.nominal.m_as(1 / u.s), expected.flat[i], atol=5e-15, rtol=0
+        )
+        residual = q - z if i in (0, 4, 8) else q
+        assert not residual.uncertainty.missing
+
+
+def test_preserve_small_anisotropic_responses_by_site_and_source_column(sites):
+    source = Source("scale", False)
+    step = np.spacing(1.0)
+    zero = row(Quantity.exact([0, 0] * u.m))
+    parts = [zero] * 9
+    for i in (0, 4, 8):
+        effect = [[-2, 1 + (step if i == 0 else 0)], [0, -3]]
+        parts[i] = row(Quantity.from_responses([0, 0] * u.m, {source: effect}))
+
+    r = np.array([[0.6, 0.8, 0], [-0.8, 0.6, 0], [0, 0, 1]])
+    tensor = TensorSamples(sites, parts, "F")
+    xy = rotate(tensor, [r, r.T], frame="local").components[1].values
+
+    # Only the second column at the first site contributes, through Rxx Ryx.
+    np.testing.assert_array_equal(
+        xy.responses[source].toarray(), [[0, -0.48 * step], [0, 0]]
+    )
+    assert xy[0].uncertainty.missing == ("scale",)
+    assert not xy[1].uncertainty.missing
+
+
+def test_rotation_permuting_axes_preserves_disparate_coefficients(sites):
+    source = Source("scale", False)
+    parts = [row(Quantity.exact([0, 0] * u.m))] * 9
+    for i, scale in zip((0, 4, 8), (0.11, 0.04, 0.07), strict=True):
+        parts[i] = row(
+            Quantity.from_responses([0, 0] * u.m, {source: [[scale], [-scale]]})
+        )
+
+    rotated = rotate(
+        TensorSamples(sites, parts, "F"), np.eye(3)[[1, 2, 0]], frame="local"
+    )
+
+    # A permutation involves no arithmetic. Subtracting 0.04 and adding
+    # it back to 0.11 would change a signed response by one ulp.
+    np.testing.assert_array_equal(
+        rotated.components[8].values.responses[source].toarray(), [[0.11], [-0.11]]
+    )
