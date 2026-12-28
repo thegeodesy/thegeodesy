@@ -125,3 +125,24 @@ def test_finite_magnitudes_and_overflow():
 
     with pytest.raises(FloatingPointError):
         adjust_linear([[1], [1]], [1e308, -1e308], [1, 1])
+
+
+def test_ordinary_line_and_variance_factor():
+    # Symmetric abscissae give orthogonal columns. The residual [1, -2, 1]
+    # leaves the slope and intercept unchanged with one degree of freedom.
+    design = [[1, -1], [1, 0], [1, 1]]
+    fit = adjust_linear(design, [3, 2, 7])
+    scaled = adjust_linear(design, [3, 2, 7], [4, 4, 4])
+
+    assert_allclose(fit.parameters, [4, 2], atol=2e-14, rtol=0)
+    assert fit.variance_factor == pytest.approx(6)
+    assert scaled.variance_factor == pytest.approx(1.5)
+    assert_allclose(fit.covariance, np.diag([1 / 3, 1 / 2]), atol=2e-14, rtol=0)
+    for item in fit, scaled:
+        assert_allclose(item.estimated_covariance, np.diag([2, 3]), atol=2e-14, rtol=0)
+
+    with pytest.raises(ValueError, match="redundancy"):
+        _ = adjust_linear([[1]], [2]).estimated_covariance
+
+    with pytest.raises(FloatingPointError):
+        _ = adjust_linear([[1e-154], [1e-154]], [-1e3, 1e3]).estimated_covariance

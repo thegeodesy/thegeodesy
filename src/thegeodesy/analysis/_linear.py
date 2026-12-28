@@ -46,7 +46,9 @@ class LinearAdjustment:
         covariance the precision acts only on the stochastic subspace
         after conversion to correlation units.
     chi_square : float
-        Squared norm of the whitened residuals, dimensionless.
+        Weighted residual sum of squares. This is dimensionless for
+        absolute observation covariance. With unit weights it has
+        squared observation units.
     rank, degrees_of_freedom : int
         Number of identifiable parameters (including exact constraints)
         and stochastic residual degrees of freedom.
@@ -66,6 +68,25 @@ class LinearAdjustment:
     rank: int
     degrees_of_freedom: int
     null_space: np.ndarray
+
+    @property
+    def variance_factor(self):
+        """Estimate the common variance scale from redundant observations.
+
+        Interpret the supplied covariance as a cofactor matrix Q in
+        C = σ₀² Q. For equal weights this is the residual mean square.
+        Requires positive stochastic degrees of freedom and a correct
+        mean model. An absolute covariance needs no rescaling.
+        """
+        if self.degrees_of_freedom <= 0:
+            raise ValueError("No redundancy to estimate a variance factor")
+        return self.chi_square / self.degrees_of_freedom
+
+    @property
+    def estimated_covariance(self):
+        """Parameter covariance with estimated common scale, in product units."""
+        with np.errstate(over="raise", invalid="raise"):
+            return self.covariance * self.variance_factor
 
     def contrast(self, coefficients):
         """Return the estimate and formal variance of an identifiable contrast.
@@ -187,7 +208,7 @@ def _column_norms(white):
 def adjust_linear(
     design,
     observations,
-    covariance,
+    covariance=None,
     *,
     rcond=None,
     column_scales=None,
@@ -195,7 +216,7 @@ def adjust_linear(
     allow_singular=False,
     allow_rank_deficient=False,
 ):
-    """Estimate parameters of a linear model with fixed observation covariance.
+    """Fit the linear Gauss-Markov model by ordinary or generalised least squares.
 
     Parameters
     ----------
@@ -206,11 +227,15 @@ def adjust_linear(
     observations : array_like of shape (n,)
         Measured values y in row order. Subtract any known offsets first.
         Centre large common levels to preserve small residuals.
-    covariance : array_like of shape (n, n) or (n,)
+    covariance : array_like of shape (n, n) or (n,), optional
         Observation covariance C in product units, or
         independent variances in squared units. The vector form avoids
         allocating a square observation matrix in the default solve.
         Positive definite unless explicitly allowing singular covariance.
+        Omit for independent observations with equal weight in common
+        units. Then covariance is reported at unit variance. For an
+        unknown common variance use the result's ``variance_factor``
+        and ``estimated_covariance`` with positive redundancy.
     rcond : float, optional
         Relative rank tolerance between zero and one, default
         max(n, p) times float64 machine epsilon. Retain singular values
@@ -251,6 +276,11 @@ def adjust_linear(
 
     Notes
     -----
+    In the Gauss-Markov model E[e] = 0 and C = σ₀² Q. If only the
+    cofactor matrix Q is known, supply Q and estimate the common factor
+    by the weighted residual sum of squares divided by the stochastic
+    degrees of freedom. Ordinary least squares uses Q = I.
+
     For y = A x + e with covariance C = L Lᵀ, minimise the squared
     norm of L⁻¹(y - A x) [1]_. Compute the gain G = (L⁻¹ A)⁺ L⁻¹
     by a column-scaled singular value decomposition and triangular solves.
@@ -284,6 +314,11 @@ def adjust_linear(
     Examples
     --------
     >>> from thegeodesy.analysis import adjust_linear
+    >>> level = adjust_linear([[1], [1], [1]], [3, 5, 7])
+    >>> round(level.parameters[0].item(), 6), round(level.variance_factor, 6)
+    (5.0, 4.0)
+    >>> round(level.estimated_covariance.item(), 6)
+    1.333333
     >>> fit = adjust_linear([[1], [1]], [1, 5], [[4, 1], [1, 2]])
     >>> fit.parameters.round(6).tolist()
     [4.0]
@@ -295,6 +330,8 @@ def adjust_linear(
     >>> round(estimate, 6), round(variance, 6)
     (3.0, 4.0)
     """
+    if covariance is None:
+        covariance = np.ones(_array(observations, "observations", (1,)).size)
     a, y, c, rcond = _inputs(design, observations, covariance, rcond)
     n, p = a.shape
     if column_scales is not None:
