@@ -11,7 +11,7 @@ from ._linear import _array, _cholesky, adjust_linear
 
 
 class ConvergenceError(RuntimeError):
-    """The Gauss-Helmert fit exhausted its iteration limit without convergence.
+    """The adjustment exhausted its iteration limit without convergence.
 
     Attributes
     ----------
@@ -19,10 +19,10 @@ class ConvergenceError(RuntimeError):
         Number of attempted updates.
     """
 
-    def __init__(self, iterations):
+    def __init__(self, iterations, method="Gauss-Helmert"):
         self.iterations = iterations
         super().__init__(
-            f"Gauss-Helmert adjustment did not converge in {iterations} iterations"
+            f"{method} adjustment did not converge in {iterations} iterations"
         )
 
 

@@ -1,0 +1,260 @@
+"""Huber adjustment in independent measurement blocks with shared effects."""
+
+from collections.abc import Mapping, Set
+from dataclasses import dataclass, field
+from numbers import Integral, Real
+
+import numpy as np
+
+from ._implicit import ConvergenceError
+from ._linear import _EPS, _array, _cholesky, _inputs, _whiten, adjust_linear
+
+
+def _partition(groups, n, cutoff):
+    if groups is None:
+        groups = range(n)
+    if isinstance(groups, str | bytes | Set | Mapping):
+        raise TypeError("Supply ordered group labels")
+    labels = tuple(groups)
+    if len(labels) != n or any(
+        isinstance(g, bool)
+        or not (
+            isinstance(g, Integral) or (isinstance(g, str) and g and g.strip() == g)
+        )
+        for g in labels
+    ):
+        raise ValueError("Supply one integer or non-blank string group per observation")
+    keys = tuple(dict.fromkeys(labels))
+    numbers = {g: i for i, g in enumerate(keys)}
+    index = np.array([numbers[g] for g in labels])
+    c = _array(cutoff, "cutoff", (0, 1))
+    if not c.ndim:
+        c = np.full(len(keys), c)
+    if c.shape != (len(keys),) or np.any(c <= 0):
+        raise ValueError("Supply a positive cutoff per group")
+    return keys, index, c.copy()
+
+
+def _settings(max_iterations, rtol):
+    if (
+        isinstance(max_iterations, bool)
+        or not isinstance(max_iterations, Integral)
+        or max_iterations < 1
+    ):
+        raise ValueError("Expected a positive integer max_iterations")
+    if not isinstance(rtol, Real) or not 0 < rtol < 1:
+        raise ValueError("Expected 0 < rtol < 1")
+
+
+def _noise(c, shared, index):
+    n = len(index)
+    if shared is None:
+        effects = np.empty((n, 0))
+        noise = c.copy()
+    else:
+        effects = _array(shared, "shared effects", (2,)).copy()
+        if len(effects) != n:
+            raise ValueError("Expected one shared effect row per observation")
+        noise = (np.diag(c) if c.ndim == 1 else c) - effects @ effects.T
+    if noise.ndim == 2:
+        # Subtraction can leave rounding noise where two rows share only
+        # the declared Gaussian effects. Compare in correlation units.
+        std = np.sqrt(abs(c if c.ndim == 1 else c.diagonal()))
+        tol = 16 * _EPS * max(1, effects.shape[1]) * std[:, None] * std
+        outside = index[:, None] != index
+        if np.any(abs(noise[outside]) > tol[outside]):
+            raise ValueError(
+                "Cross-group covariance requires shared effects or a common group"
+            )
+        noise[outside] = 0
+    return noise, effects
+
+
+def _loss(white, index, cutoff):
+    radii = np.zeros_like(cutoff)
+    np.hypot.at(radii, index, white)
+    bounded = np.minimum(radii, cutoff)
+    weights = cutoff / np.maximum(radii, cutoff)
+    cost = bounded @ (radii - 0.5 * bounded)
+    if not np.isfinite(cost) or not np.all(weights > 0):
+        raise FloatingPointError("Nonfinite Huber loss or unrepresentable weight")
+    return radii, weights, float(cost)
+
+
+@dataclass(frozen=True, slots=True)
+class _Problem:
+    design: np.ndarray
+    observations: np.ndarray
+    covariance: np.ndarray
+    lower: np.ndarray
+    shared: np.ndarray
+    index: np.ndarray
+    cutoff: np.ndarray
+    rcond: float
+
+    def system(self):
+        """Append the Gaussian source equations below the whitened data."""
+        z = np.column_stack((self.design, self.shared))
+        k = self.shared.shape[1]
+        return np.vstack(
+            (_whiten(self.lower, z), np.eye(k, z.shape[1], k=self.design.shape[1]))
+        )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class HuberAdjustment:
+    """Linear Huber fit with external scales and labelled measurement groups.
+
+    Attributes
+    ----------
+    parameters : ndarray of shape (p,)
+        Estimates in design order and parameter units.
+    residuals : ndarray of shape (n,)
+        Observed minus fitted values y - Ax in original units, including
+        any fitted source effects.
+    source_offsets : ndarray of shape (k,)
+        Fitted amplitudes of shared sources in standard deviation units.
+    groups : tuple
+        Distinct group labels in first appearance order.
+    radii, weights : ndarray
+        Whitened residual norms after removing the shared effects and
+        dimensionless precision multipliers in group order. A small weight
+        does not establish a faulty reading.
+    objective : float
+        Sum of Huber losses and half the squared source offsets.
+    iterations : int
+        Number of weighted solves including the initial quadratic fit.
+    """
+
+    parameters: np.ndarray
+    residuals: np.ndarray
+    source_offsets: np.ndarray
+    groups: tuple
+    radii: np.ndarray
+    weights: np.ndarray
+    objective: float
+    iterations: int
+    _problem: _Problem = field(repr=False)
+
+
+def adjust_huber(
+    design,
+    observations,
+    covariance,
+    *,
+    groups=None,
+    cutoff=1.345,
+    max_iterations=200,
+    rtol=1e-10,
+    rcond=None,
+    column_scales=None,
+    shared=None,
+):
+    """Fit a linear model with one Huber loss per independent error group.
+
+    Parameters
+    ----------
+    design, observations : array_like
+        Full column rank design A of shape (n, p) and values y of shape
+        (n,) in matching row order. Use the numerical units of
+        ``adjust_linear``. Centre large common levels first.
+    covariance : array_like
+        Known total covariance C of shape (n, n) in product units or
+        independent variances of shape (n,) in squared observation units.
+    groups : sequence of str or int, optional
+        One label per observation. Repeated labels receive one weight.
+        The default gives each row its own group. Group by physical
+        failure mechanism. One group for all data without shared effects
+        leaves the least-squares estimate unchanged.
+    cutoff : float or array_like, default 1.345
+        Positive dimensionless threshold, scalar or one per group in
+        first appearance order. The scalar default is a tuning choice
+        for individual readings. Choose thresholds for the dimensions
+        of vector groups separately.
+    max_iterations : int, default 200
+        Maximum number of weighted fits, including the first.
+    rtol : float, default 1e-10
+        Relative tolerance on all positive weights, between zero and one.
+    rcond, column_scales : optional
+        Rank tolerance and optional geometric scales as in ``adjust_linear``.
+    shared : array_like of shape (n, k), optional
+        Signed responses F in observation units to independent standard
+        normal sources already in C. The remaining covariance C - FFᵀ
+        must be positive definite and block diagonal by group. By default
+        there are no shared sources.
+
+    Returns
+    -------
+    HuberAdjustment
+        Estimates, observed minus fitted residuals and group diagnostics.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For invalid inputs, rank loss or incompatible covariance.
+    ConvergenceError
+        If weights fail to stabilise within the requested limit.
+
+    Notes
+    -----
+    Write y = Ax + Fz + e. Minimise zᵀz/2 + sum loss(d) with one distance
+    d = ‖L⁻¹e‖ per group, where LLᵀ is its residual noise covariance.
+    For d ≤ c use loss(d) = d²/2, otherwise c(d - c/2). Each iteration
+    multiplies group precision by min(1, c/d), with unit weight at zero.
+    We extend the scalar Huber weight [1]_ (equation 17) to group radii
+    using fixed external scales in place of estimated residual scales.
+    The Gaussian source penalty stays quadratic. High leverage can mask
+    a fault. Converged weights alone do not imply a unique minimum.
+
+    References
+    ----------
+    .. [1] Duchnowski, R. and Wyszkowska, P. (2024). Robust procedures in
+       processing measurements in geodesy and surveying: a review.
+       Measurement Science and Technology 35, 052002, §3.
+       https://doi.org/10.1088/1361-6501/ad28ec
+
+    Examples
+    --------
+    Four independent differences in µGal with unit standard uncertainty.
+
+    >>> from thegeodesy.analysis import adjust_huber
+    >>> fit = adjust_huber([[1]]*4, [1, 1, 1, 9], [1]*4, cutoff=1)
+    >>> fit.parameters.round(6).tolist()
+    [1.333333]
+    """
+    _settings(max_iterations, rtol)
+    a, y, c, rcond = _inputs(design, observations, covariance, rcond)
+    n, p = a.shape
+    keys, index, limits = _partition(groups, n, cutoff)
+    with np.errstate(over="raise", invalid="raise"):
+        noise, effects = _noise(c, shared, index)
+    lower = _cholesky(noise)
+    if column_scales is not None:
+        adjust_linear(a, y, c, rcond=rcond, column_scales=column_scales)
+    problem = _Problem(
+        a.copy(), y.copy(), c.copy(), lower, effects, index, limits, rcond
+    )
+    matrix = problem.system()
+    k = effects.shape[1]
+    values = np.concatenate((_whiten(lower, y), np.zeros(k)))
+    previous = np.ones(len(keys))
+    for iteration in range(1, max_iterations + 1):
+        var = np.concatenate((1 / previous[index], np.ones(k)))
+        fit = adjust_linear(matrix, values, var, rcond=rcond)
+        x, z = fit.parameters[:p], fit.parameters[p:]
+        residuals = y - a @ x
+        radii, weights, objective = _loss(fit.residuals[:n], index, limits)
+        if np.all(abs(previous - weights) <= rtol * previous):
+            return HuberAdjustment(
+                x,
+                residuals,
+                z,
+                keys,
+                radii,
+                weights,
+                float(objective + 0.5 * (z @ z)),
+                iteration,
+                problem,
+            )
+        previous = weights
+    raise ConvergenceError(max_iterations, "Huber")
