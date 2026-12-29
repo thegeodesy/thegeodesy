@@ -38,7 +38,7 @@ def validate(project: str, directory: Path, tag: str = "") -> str:
         if canonicalize_name(metadata["Name"]) != canonicalize_name(project):
             raise ValueError("Distribution project name does not match")
         version = Version(metadata["Version"])
-        if str(version) in {"0.0.0", "0+unknown"}:
+        if str(version) in {"0.0.0", "0.0.0.dev0", "0+unknown"}:
             raise ValueError("Fallback versions cannot be distributed")
         versions.append(version)
     if versions[0] != versions[1]:

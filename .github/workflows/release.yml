@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   checks:
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ github.event.release.tag_name || github.sha }}
       release-tag: ${{ github.event.release.tag_name || '' }}
