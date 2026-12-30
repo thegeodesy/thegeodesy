@@ -23,6 +23,7 @@ from ._sampling import (
 from ._shell import ShellMass, mass_correction, shell_mass
 from ._simple import RadialGravity, centrifugal, monopole, radial_gravity
 from ._tensor import harmonic_tensor, spherical_frame
+from ._tides import TidalField, degree_two_tide, sample_tide
 from ._zonals import normal_zonals, subtract_normal_zonals
 
 __all__ = [
@@ -40,8 +41,10 @@ __all__ = [
     "PrismField",
     "RadialGravity",
     "ShellMass",
+    "TidalField",
     "centrifugal",
     "clairaut_gravity",
+    "degree_two_tide",
     "disturbing_functionals",
     "evaluate_harmonics",
     "harmonic_field",
@@ -56,6 +59,7 @@ __all__ = [
     "radial_factors",
     "radial_gravity",
     "sample_harmonics",
+    "sample_tide",
     "shell_mass",
     "slab_attraction",
     "spherical_cap_attraction",
