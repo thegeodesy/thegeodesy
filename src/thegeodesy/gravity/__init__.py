@@ -1,5 +1,6 @@
-"""Normal gravity and exterior harmonic fields."""
+"""Normal gravity, mass attraction and exterior harmonic fields."""
 
+from ._attraction import slab_attraction, spherical_cap_attraction
 from ._functionals import DisturbingFunctionals, disturbing_functionals
 from ._harmonics import HarmonicField, harmonic_field, radial_factors
 from ._height import normal_gravity, vertical_gradient
@@ -52,6 +53,8 @@ __all__ = [
     "radial_factors",
     "radial_gravity",
     "sample_harmonics",
+    "slab_attraction",
+    "spherical_cap_attraction",
     "spherical_frame",
     "subtract_normal_zonals",
     "surface_gravity",

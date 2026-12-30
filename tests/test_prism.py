@@ -81,3 +81,38 @@ def test_slender_prism_across_switch(x):
             q.magnitude, expected, rtol=1e-12, atol=1e-14 * np.max(abs(expected))
         )
     np.testing.assert_array_equal(f.acceleration.magnitude[1:], 0)
+
+
+def test_gravitational_constant_choice():
+    # Use sites on both sides of the switch to volume integration.
+    sites = [[-70, -65, -90], [6000, 4000, -9000]] * u.m
+    unit = u.m**3 / (u.kg * u.s**2)
+    args = (BOUNDS * u.m, sites)
+    default = prism_field(*args, density=DENSITY)
+    codata = prism_field(
+        *args, density=DENSITY, gravitational_constant=6.67430e-11 * unit
+    )
+    earlier = prism_field(
+        *args,
+        density=DENSITY,
+        gravitational_constant=6.67428e-8 * u.cm**3 / (u.g * u.s**2),
+    )
+    for actual, explicit, other in zip(default, codata, earlier, strict=True):
+        np.testing.assert_array_equal(actual.magnitude, explicit.magnitude)
+        # Only the unit conversion and final scale differ.
+        np.testing.assert_allclose(
+            other.magnitude, actual.magnitude * (6.67428 / 6.67430), rtol=2e-15
+        )
+
+
+@pytest.mark.parametrize(
+    "value", [1 * u.kg, -1 * u.m**3 / (u.kg * u.s**2), [1] * u.m**3 / (u.kg * u.s**2)]
+)
+def test_invalid_gravitational_constant(value):
+    with pytest.raises(ValueError):
+        prism_field(
+            BOUNDS * u.m,
+            [5, 21, 90] * u.m,
+            density=DENSITY,
+            gravitational_constant=value,
+        )
