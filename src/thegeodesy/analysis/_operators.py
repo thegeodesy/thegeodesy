@@ -52,6 +52,34 @@ def _mean_response(weights, matrix):
     return csr_matrix((values, columns, [0, len(columns)]), shape=(1, m.shape[1]))
 
 
+def _integer_outputs(nominal, ids, rows):
+    """Choose one lossless dtype for absolute levels and directed changes."""
+    readings = dict(zip(ids, map(int, nominal.magnitude), strict=True))
+    results = {}
+    for name, row in rows.items():
+        if row.kind == "absolute":
+            results[name] = readings[row.samples[0]]
+        elif row.kind == "difference":
+            # Subtract Python integers. Fixed-width arithmetic can wrap and
+            # casting the endpoints first loses adjacent values above 2**53.
+            start, end = row.samples
+            results[name] = readings[end] - readings[start]
+
+    if len(results) == len(rows):
+        low, high = min(results.values()), max(results.values())
+        for dtype in (nominal.dtype, np.dtype("int64"), np.dtype("uint64")):
+            bounds = np.iinfo(dtype)
+            if bounds.min <= low and high <= bounds.max:
+                return {name: dtype.type(value) for name, value in results.items()}
+
+    # Means require floating point. Large unsigned levels and a negative
+    # change can also lack a common integer type. Never silently round a
+    # level or change when stacking heterogeneous rows.
+    if any(int(float(value)) != value for value in results.values()):
+        raise ValueError("No common exact representation for the observation rows")
+    return {name: float(value) for name, value in results.items()}
+
+
 @dataclass(frozen=True, slots=True)
 class ObservationRow:
     """Define an absolute sample, directed difference or weighted mean.
@@ -121,14 +149,27 @@ class ObservationRow:
             raise ValueError("Mean weights must sum to one")
         return cls("mean", tuple(terms), tuple(a / total for a in w))
 
-    def _apply(self, q):
+    def _apply(self, q, integer_value=None):
         from thegeodesy import u
-        from thegeodesy.metrology import Quantity
+        from thegeodesy.metrology import Quantity, propagate
+        from thegeodesy.metrology._quantity import _increment
 
         if self.kind == "absolute":
+            if integer_value is not None:
+                return q[0].with_nominal(u.Quantity(integer_value, q.nominal.units))
             return q[0]
         if self.kind == "difference":
-            return q[1] - q[0]
+            v = q.nominal
+            if integer_value is not None:
+                change = integer_value
+            else:
+                start, end = v.magnitude.astype(
+                    np.result_type(v.dtype, float), copy=False
+                )
+                change = end - start
+            nominal = u.Quantity(change, _increment(v.units))
+            return propagate(nominal, (q, [self.weights]))
+
         # Ignore exact zero coefficients when choosing a centre. Centre
         # both nominal values and source responses to preserve common offsets.
         w = np.asarray(self.weights)
@@ -217,14 +258,22 @@ class ObservationOperator:
         Returns
         -------
         ObservationVector
-            Values in output order. The covariance is A C Aᵀ for the
-            operator matrix A. Centring preserves unit gain on a shared
-            offset even when the absolute values are large.
+            Values in output order. Integer endpoints are subtracted
+            exactly. Absolute levels and differences retain their integer
+            dtype when possible. Otherwise they use a common 64-bit integer
+            type or exact binary64 values. Combining them with means
+            requires binary64 representation. Floating differences use
+            at least binary64 precision. Centring preserves unit gain on
+            a shared offset in a mean. For known covariance C the result
+            has covariance A C Aᵀ, with operator matrix A.
+            Unresolved sources retain their signed sensitivities.
 
         Raises
         ------
         TypeError, ValueError
             For invalid, masked or reordered samples or incompatible units.
+            The integer levels and differences must admit a common exact
+            output dtype. Evaluate incompatible rows separately.
         """
         # Metrology itself uses the lower-level analysis routines.
         from thegeodesy.data import ObservationVector
@@ -240,9 +289,15 @@ class ObservationOperator:
         v = samples.values.nominal
         if "difference" in kinds and len(kinds) > 1 and (v - v).units != v.units:
             raise ValueError("Use linear units for mixed observations")
+
+        integers = {}
+        if v.dtype.kind in "iu" and ("difference" in kinds or len(kinds) > 1):
+            integers = _integer_outputs(v, self.ids, self.rows)
         index = {k: i for i, k in enumerate(self.ids)}
         values = Quantity.stack(
-            row._apply(samples.values[[index[k] for k in row.samples]])
-            for row in self.rows.values()
+            row._apply(
+                samples.values[[index[k] for k in row.samples]], integers.get(name)
+            )
+            for name, row in self.rows.items()
         )
         return ObservationVector(tuple(self.rows), values)
