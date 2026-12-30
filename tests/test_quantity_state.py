@@ -173,6 +173,14 @@ def test_failed_batch_does_not_reserve_sources():
         state.restore(registry)
 
 
+def test_invalid_conversion_cannot_erase_a_nonzero_estimate():
+    original = Quantity.exact([0] * u.hPa)
+    saved = QuantityState.capture(original.to(u.Pa))
+    tiny = [np.nextafter(0.0, 1.0)] * u.Pa
+    with pytest.raises(ValueError, match="origin"):
+        replace(saved, nominal=tiny).restore()
+
+
 @pytest.mark.parametrize("unit, target", [(u.mmHg, u.Pa), (u.uGal / u.m, u.E)])
 def test_original_response_basis_survives_independent_saves(unit, target):
     x = Quantity([1, 2] * unit, name="unresolved")

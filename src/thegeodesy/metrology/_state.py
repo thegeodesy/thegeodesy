@@ -141,9 +141,10 @@ class QuantityState:
         One sparse response per source in budget order. An exact value
         has no effects. An unknown contribution can cancel in a difference.
     origin : QuantityState, optional
-        The unconverted record when the most recent operation was a unit
-        change. Retaining it avoids rounding an inverse scale product into
-        a spurious unresolved contribution. Nested origins are invalid.
+        The record in the original response basis. Retaining it avoids
+        rounding an inverse scale product into a spurious unresolved
+        contribution. An estimate computed in the displayed unit may
+        round on conversion to the original unit. Nested origins are invalid.
 
     Examples
     --------
@@ -254,13 +255,21 @@ class QuantityState:
                 raise ValueError("Invalid conversion origin")
             original = self.origin.restore(staged)
             converted = original.to(value.units)
-            if (
-                not np.array_equal(converted.nominal.magnitude, value.magnitude)
-                or tuple(converted._effects) != tuple(responses)
-                or any(
-                    (converted._effects[key] != matrix).nnz
-                    for key, matrix in responses.items()
-                )
+            if tuple(converted._effects) != tuple(responses) or any(
+                (converted._effects[key] != matrix).nnz
+                for key, matrix in responses.items()
             ):
                 raise ValueError("Inconsistent conversion origin")
-            return converted
+            if np.array_equal(converted.nominal.magnitude, value.magnitude):
+                return converted
+            # When the estimate was evaluated in the displayed unit,
+            # the original nominal must match its exact conversion in
+            # the other direction. Signed responses still match above.
+            if not np.array_equal(
+                value.m_as(original.original_unit), original.nominal.magnitude
+            ):
+                raise ValueError("Inconsistent conversion origin")
+            try:
+                return converted._with_displayed_nominal(value)
+            except FloatingPointError as exc:
+                raise ValueError("Inconsistent conversion origin") from exc
