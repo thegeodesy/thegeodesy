@@ -13,7 +13,7 @@ from thegeodesy.gravity import (
     surface_gravity,
     vertical_gradient,
 )
-from thegeodesy.metrology import Quantity
+from thegeodesy.metrology import Quantity, QuantityState
 
 G = u.m / u.s**2
 PHI = [38, -57, 45] * u.deg
@@ -111,3 +111,63 @@ def test_sphere_has_no_latitude_response():
     assert not result.uncertainty.missing
     assert_allclose(result.nominal.m_as(G), [0.5] * 5)
     assert_allclose(result.uncertainty.std.m_as(G), 0.0005, rtol=1e-15)
+
+
+@pytest.mark.parametrize("value", [6 * u.km, 6000 * u.m])
+@pytest.mark.parametrize("delta", [0.0, 1e-14])
+def test_fixed_height_slope_in_observation_unit(value, delta):
+    # A shared unknown must cancel exactly. Even 1e-14 mGal/m of
+    # unmatched slope still multiplies an unknown height error.
+    height = Quantity(value, name="altitude")
+    reading = Quantity.exact(980500 * u.mGal) - height * (
+        (0.3086 + delta) * u.mGal / u.m
+    )
+    saved_height = QuantityState.capture(height.to(u.m)).restore()
+    saved_reading = QuantityState.capture(reading.to(u.Gal)).restore()
+
+    unit = saved_reading.original_unit
+    normal = normal_gravity(
+        45 * u.deg, ellipsoidal_height=saved_height, law="linear", unit=unit
+    )
+    residual = saved_reading.to(unit) - normal
+
+    assert normal.nominal.units == normal.original_unit == u.mGal
+    assert residual.uncertainty.missing == (("altitude",) if delta else ())
+    # At 6 km the reduction from the surface is exactly 1851.6 mGal
+    # before rounding two values of order 10^6 mGal to binary64.
+    expected = surface_gravity(45 * u.deg).m_as(u.mGal) - 1851.6
+    np.testing.assert_array_max_ulp(normal.nominal.magnitude, expected, maxulp=2)
+
+
+def test_fixed_gradient_retains_shared_latitude_and_vector_height():
+    lat = Quantity(45 * u.deg, name="latitude")
+    height = Quantity([1.0, 2.0] * u.km, uncertainty=[0.5, 0.1])
+    model = normal_gravity(lat, ellipsoidal_height=0 * u.m, law="linear")
+    expected = model.to(u.mGal) - height.to(u.m) * (0.3086 * u.mGal / u.m)
+
+    result = normal_gravity(lat, ellipsoidal_height=height, law="linear", unit=u.mGal)
+    assert result.uncertainty.missing == ("latitude",)
+    np.testing.assert_array_equal((result - expected).uncertainty.std.magnitude, [0, 0])
+
+
+@pytest.mark.parametrize("law", ["closed", "latitude", "equator", "linear"])
+def test_normal_gravity_output_unit_preserves_si_default(law):
+    plain = normal_gravity(PHI, ellipsoidal_height=H, law=law)
+    scaled = normal_gravity(PHI, ellipsoidal_height=H, law=law, unit=u.Gal)
+    assert plain.units == G and scaled.units == u.Gal
+    np.testing.assert_array_equal(scaled.magnitude, plain.m_as(u.Gal))
+
+    heights = Quantity(H, name="height")
+    measured = normal_gravity(PHI, ellipsoidal_height=heights, law=law, unit=u.Gal)
+    assert measured.nominal.units == u.Gal
+    if law != "linear":
+        original = normal_gravity(PHI, ellipsoidal_height=heights, law=law)
+        assert not (measured - original.to(u.Gal)).uncertainty.missing
+
+
+def test_require_acceleration_unit():
+    for unit in (u.m, u.mGal / u.rad):
+        with pytest.raises(ValueError, match="acceleration"):
+            normal_gravity(PHI, ellipsoidal_height=H, unit=unit)
+    with pytest.raises(TypeError, match="unit"):
+        normal_gravity(PHI, ellipsoidal_height=H, unit=1 * u.mGal)
