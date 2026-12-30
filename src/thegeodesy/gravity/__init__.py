@@ -1,5 +1,6 @@
 """Normal gravity and exterior harmonic fields."""
 
+from ._functionals import DisturbingFunctionals, disturbing_functionals
 from ._harmonics import HarmonicField, harmonic_field, radial_factors
 from ._height import normal_gravity, vertical_gradient
 from ._level import GRS80, GSK2011, PZ90, WGS84, LevelEllipsoid
@@ -27,6 +28,7 @@ __all__ = [
     "GSK2011",
     "PZ90",
     "WGS84",
+    "DisturbingFunctionals",
     "GravityObservables",
     "HarmonicEvaluation",
     "HarmonicField",
@@ -37,6 +39,7 @@ __all__ = [
     "RadialGravity",
     "centrifugal",
     "clairaut_gravity",
+    "disturbing_functionals",
     "evaluate_harmonics",
     "harmonic_field",
     "harmonic_observables",
