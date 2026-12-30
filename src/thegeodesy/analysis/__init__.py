@@ -5,6 +5,7 @@ from ._huber import HuberAdjustment, adjust_huber
 from ._implicit import ConvergenceError, ImplicitAdjustment, adjust_implicit
 from ._implicit_huber import HuberImplicitAdjustment, adjust_implicit_huber
 from ._linear import LinearAdjustment, RankError, adjust_linear
+from ._linear_map import verify_linear_map
 from ._operators import ObservationOperator, ObservationRow
 from ._propagation import covariance_factor, cross_covariance, propagate_responses
 from ._sensitivity import HuberSensitivity
@@ -28,4 +29,5 @@ __all__ = [
     "cross_covariance",
     "diagnose_linear",
     "propagate_responses",
+    "verify_linear_map",
 ]
