@@ -9,6 +9,7 @@ from ._records import (
     restore_epoch,
     restore_orientation,
 )
+from ._rotation import celestial_to_terrestrial
 
 __all__ = [
     "ClockConversion",
@@ -16,6 +17,7 @@ __all__ = [
     "Epoch",
     "Interval",
     "RotationTime",
+    "celestial_to_terrestrial",
     "epoch_record",
     "orientation_record",
     "restore_epoch",
