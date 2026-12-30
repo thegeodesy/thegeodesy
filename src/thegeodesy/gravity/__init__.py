@@ -20,6 +20,7 @@ from ._sampling import (
 )
 from ._simple import RadialGravity, centrifugal, monopole, radial_gravity
 from ._tensor import harmonic_tensor, spherical_frame
+from ._zonals import normal_zonals, subtract_normal_zonals
 
 __all__ = [
     "GRS80",
@@ -43,11 +44,13 @@ __all__ = [
     "monopole",
     "normal_field",
     "normal_gravity",
+    "normal_zonals",
     "prism_field",
     "radial_factors",
     "radial_gravity",
     "sample_harmonics",
     "spherical_frame",
+    "subtract_normal_zonals",
     "surface_gravity",
     "vertical_gradient",
     "zonal_potential",
