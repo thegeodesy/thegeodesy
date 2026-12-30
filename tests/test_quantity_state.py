@@ -9,6 +9,17 @@ from thegeodesy import u
 from thegeodesy.metrology import Quantity, QuantityState, SourceRegistry
 
 
+def test_original_unit_follows_conversions_and_survives_restore():
+    height = Quantity([6, 2] * u.km)
+    metres = height.to(u.cm).to(u.m)
+
+    assert height.original_unit == metres.original_unit == u.km
+    assert metres[0].original_unit == u.km
+    assert QuantityState.capture(metres).restore().original_unit == u.km
+    assert (metres + 1 * u.m).original_unit == u.m
+    assert metres.nominal.units == u.m
+
+
 @pytest.mark.parametrize("reverse", [True, False])
 def test_independent_restore_in_both_orders(reverse):
     shared = Quantity(0 * u.mm, uncertainty=0.6, name="zero")

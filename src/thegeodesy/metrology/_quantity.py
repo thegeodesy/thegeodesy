@@ -431,6 +431,25 @@ class Quantity:
         return self._value.copy()
 
     @property
+    def original_unit(self):
+        """Pint unit in which this result was formed before unit conversions.
+
+        Converting or selecting values preserves this unit. Arithmetic
+        creates a new result with its own unit. Use the original unit to
+        combine signed responses before converting the result for display.
+
+        Examples
+        --------
+        >>> from thegeodesy import u
+        >>> from thegeodesy.metrology import Quantity
+        >>> g = Quantity(980500 * u.mGal).to(u.Gal)
+        >>> g.original_unit == u.mGal
+        True
+        """
+        origin = self if self._origin is None else self._origin
+        return origin._value.units
+
+    @property
     def uncertainty(self):
         """The budget of signed source responses for this result."""
         return UncertaintyBudget(self)
