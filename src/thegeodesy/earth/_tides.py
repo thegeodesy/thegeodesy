@@ -1,5 +1,7 @@
 """Instantaneous in-phase response to the direct degree-two tide."""
 
+from collections.abc import Mapping
+from inspect import getattr_static
 from typing import NamedTuple
 
 import numpy as np
@@ -137,30 +139,67 @@ class TideResponse(NamedTuple):
         return -distance * self.tilt_along(azimuth).m_as(u.rad) * u.m
 
 
+def _labelled(value):
+    """Recognise units before a labelled array drops them in __array__."""
+    if type(value) in (float, int):
+        return False
+
+    # A table row called "unit" can be visible through __getattr__.
+    # Look for actual unit attributes, including those on the wrapped data.
+    attrs = getattr(value, "attrs", None)
+    if (
+        getattr_static(value, "unit", None) is not None
+        or getattr_static(value, "units", None) is not None
+        or (isinstance(attrs, Mapping) and ("unit" in attrs or "units" in attrs))
+    ):
+        return True
+    if not hasattr(value, "__array__") or isinstance(value, (np.ndarray, np.generic)):
+        return False
+    data = getattr(value, "data", None)
+    if (
+        getattr_static(data, "unit", None) is not None
+        or getattr_static(data, "units", None) is not None
+    ):
+        return True
+    if np.ma.is_masked(data):
+        raise ValueError("Supply unmasked real response factors")
+    return False
+
+
 def _check_plain(value):
-    # NumPy can silently discard units on individual elements of a sequence.
-    if isinstance(value, pint.Quantity):
-        raise TypeError("Apply units to the whole array of response factors")
-    if isinstance(value, (list, tuple)):
+    # Inspect elements before NumPy can promote flags or strip masks and units.
+    if _labelled(value):
+        raise TypeError("Supply the complete vector as one dimensionless quantity")
+    if isinstance(value, (bool, np.bool_, str, bytes)) or np.ma.is_masked(value):
+        raise ValueError("Supply unmasked real response factors")
+    if isinstance(value, memoryview) or hasattr(value, "__array__"):
+        if np.asarray(value).dtype.kind not in "iuf":
+            raise ValueError("Supply unmasked real response factors")
+    elif hasattr(value, "__len__") and hasattr(value, "__getitem__"):
         for item in value:
             _check_plain(item)
 
 
-def _factor(value, shape):
+def _response_factors(value):
+    """Validate dimensionless response numbers before any broadcasting."""
     if isinstance(value, pint.Quantity):
         if not isinstance(value, u.Quantity):
             raise TypeError("Use the shared registry for response factors")
         if u.Quantity(1.0, value.units).to_base_units().units != u.dimensionless:
             raise ValueError("Supply dimensionless response factors")
-        return np.broadcast_to(_values(value, u.dimensionless), shape)
+        return _values(value, u.dimensionless)
     _check_plain(value)
     raw = np.asarray(value)
-    if raw.dtype.kind not in "iuf" or np.ma.is_masked(value):
+    if raw.dtype.kind not in "iuf":
         raise ValueError("Supply unmasked real response factors")
     values = raw.astype(float, copy=False)
     if not np.isfinite(values).all():
         raise ValueError("Supply finite response factors")
-    return np.broadcast_to(values, shape)
+    return values
+
+
+def _factor(value, shape):
+    return np.broadcast_to(_response_factors(value), shape)
 
 
 def tide_response(
@@ -193,8 +232,8 @@ def tide_response(
         Override the factors for inward gravity and for both tilt and
         physical height independently. Omit to derive them from h2 and k2.
         All factors and gravity must broadcast to the field shape.
-        Supply factors as numbers or a single dimensionless quantity
-        per array from the shared registry.
+        Supply unmasked real numbers or a single dimensionless quantity
+        per array from the shared registry. Boolean flags are invalid.
     pole_longitude : pint.Quantity, optional
         East longitude selecting the local meridian on the rotation axis,
         default zero. Ignored off the axis.
