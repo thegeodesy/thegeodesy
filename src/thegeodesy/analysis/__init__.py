@@ -7,7 +7,7 @@ from ._implicit_huber import HuberImplicitAdjustment, adjust_implicit_huber
 from ._linear import LinearAdjustment, RankError, adjust_linear
 from ._operators import ObservationOperator, ObservationRow
 from ._propagation import covariance_factor, cross_covariance, propagate_responses
-from ._sensitivity import HuberSensitivity
+from ._sensitivity import HuberSensitivity, LinearSensitivity
 
 __all__ = [
     "ConvergenceError",
@@ -17,6 +17,7 @@ __all__ = [
     "HuberSensitivity",
     "ImplicitAdjustment",
     "LinearAdjustment",
+    "LinearSensitivity",
     "ObservationOperator",
     "ObservationRow",
     "RankError",
