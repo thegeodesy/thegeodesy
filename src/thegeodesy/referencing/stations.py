@@ -137,6 +137,96 @@ class StationHistory:
                 return segment.at(epoch)
         raise ValueError("No station solution at this epoch")
 
+    def apply_ties(self, ties, *, common_motion):
+        r"""Transfer the history to a mark sharing the source velocity.
+
+        Parameters
+        ----------
+        ties : ordered iterable of LocalTie
+            One measured target minus source XYZ displacement per segment,
+            in segment order. All ties must lead to the same mark. Each
+            measurement epoch must lie in its segment's [start, end)
+            interval, on the same scale and UTC table where applicable.
+        common_motion : bool
+            Pass True explicitly to assume a constant Cartesian displacement
+            within each segment. A tie alone cannot establish this assumption.
+
+        Returns
+        -------
+        StationHistory
+            New target history with the original coordinate epochs, velocities,
+            solution references, validity intervals and gaps. Coordinates
+            in metres retain shared errors with the source and ties.
+            Keep the measured ties separately for survey provenance.
+
+        Raises
+        ------
+        TypeError, ValueError
+            For missing common motion, invalid tie order, count, endpoints,
+            frame, ellipsoid, epoch or coordinates.
+        OverflowError
+            If an elapsed interval exceeds the signed nanosecond range.
+
+        Notes
+        -----
+        Use the linear motion term and the common-velocity constraint
+        for co-located marks in [1]_. Equal velocities imply that the
+        displacement :math:`\Delta X` measured at the tie epoch also applies
+        at the coordinate epoch :math:`t_0`. Thus at a valid time :math:`t`,
+
+        .. math::
+
+            X_B(t) = X_A(t_0) + \Delta X + V_A (t-t_0).
+
+        The velocity in metres per Julian year acts once, even when
+        :math:`t_0` lies outside the validity interval. No frame change,
+        relative motion or other displacement is modelled.
+
+        References
+        ----------
+        .. [1] IERS (2019). Terrestrial reference systems and frames.
+           IERS Conventions (2010), chapter 4, update of 1 April 2019,
+           section 4.1.5, equation (4.13) and discussion on pp. 5-6.
+           https://iers-conventions.obspm.fr/content/chapter4/icc4.pdf
+
+        Examples
+        --------
+        >>> from thegeodesy import u
+        >>> from thegeodesy.geometry import Ellipsoid, Position, Site
+        >>> from thegeodesy.referencing import Epoch, Interval
+        >>> from thegeodesy.referencing.stations import (
+        ...     LocalTie, StationHistory, StationSegment)
+        >>> t = Epoch(2451545, scale="tt")
+        >>> year = Interval(31557600 * 10**9)
+        >>> globe = Ellipsoid("sphere", "Earth", 6371*u.km, 0)
+        >>> a = Site("A", Position([6371000, 0, 0]*u.m, globe, "F", t))
+        >>> v = [0, 0.1, 0]*u.m/u.year
+        >>> segment = StationSegment(a, v, t, t + year + year, "rate")
+        >>> tie = LocalTie("A", "B", [0, 2, 0]*u.m, globe, "F", t, "survey")
+        >>> target = StationHistory([segment]).apply_ties([tie], common_motion=True)
+        >>> float(target.at(t + year).position.xyz.nominal.m_as(u.m)[1])
+        2.1
+        """
+        if common_motion is not True:
+            raise ValueError("Confirm common motion with common_motion=True")
+        if isinstance(ties, Set | Mapping):
+            raise TypeError("Expected ties in station segment order")
+        ties = tuple(ties)
+        if len(ties) != len(self.segments) or not all(
+            isinstance(tie, LocalTie) for tie in ties
+        ):
+            raise ValueError("Supply one LocalTie per station segment")
+
+        segments = []
+        for segment, tie in zip(self.segments, ties, strict=True):
+            # Validate at the survey epoch. Store the shift at the original
+            # coordinate epoch so at() accounts for the entire motion.
+            measured = tie.apply(segment.at(tie.epoch))
+            origin = segment.site.position
+            site = Site(measured.id, replace(origin, xyz=origin.xyz + tie.delta))
+            segments.append(replace(segment, site=site))
+        return StationHistory(segments)
+
 
 @dataclass(frozen=True, slots=True, eq=False)
 class LocalTie:
