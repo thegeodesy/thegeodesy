@@ -19,6 +19,7 @@ from ._sampling import (
     evaluate_harmonics,
     sample_harmonics,
 )
+from ._shell import ShellMass, mass_correction, shell_mass
 from ._simple import RadialGravity, centrifugal, monopole, radial_gravity
 from ._tensor import harmonic_tensor, spherical_frame
 from ._zonals import normal_zonals, subtract_normal_zonals
@@ -37,6 +38,7 @@ __all__ = [
     "NormalField",
     "PrismField",
     "RadialGravity",
+    "ShellMass",
     "centrifugal",
     "clairaut_gravity",
     "disturbing_functionals",
@@ -44,6 +46,7 @@ __all__ = [
     "harmonic_field",
     "harmonic_observables",
     "harmonic_tensor",
+    "mass_correction",
     "monopole",
     "normal_field",
     "normal_gravity",
@@ -52,6 +55,7 @@ __all__ = [
     "radial_factors",
     "radial_gravity",
     "sample_harmonics",
+    "shell_mass",
     "spherical_frame",
     "subtract_normal_zonals",
     "surface_gravity",
