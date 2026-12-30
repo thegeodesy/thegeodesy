@@ -8,6 +8,7 @@ import numpy as np
 from thegeodesy import u
 from thegeodesy.conventions import constants
 
+from ._attraction import _gravitational_constant
 from ._normal import _ACCEL, _POT, _values
 
 
@@ -94,7 +95,7 @@ def _distant(offset, half, order):
     return p.sum(axis=1), g, h
 
 
-def prism_field(bounds, xyz, *, density):
+def prism_field(bounds, xyz, *, density, gravitational_constant=None):
     r"""Evaluate the exterior gravity of a homogeneous rectangular prism.
 
     Parameters
@@ -108,13 +109,16 @@ def prism_field(bounds, xyz, *, density):
         and length units convertible to metres. A single point is valid.
     density : pint.Quantity
         Scalar density or signed density contrast in mass per volume.
+    gravitational_constant : pint.Quantity, optional
+        Positive scalar Newtonian constant in m³/(kg s²) or equivalent
+        units. The default is CODATA 2022, 6.67430e-11 m³/(kg s²) [2]_.
 
     Returns
     -------
     PrismField
         Positive potential for positive density, acceleration towards
         the prism and its symmetric spatial derivative. Leading dimensions
-        follow the sites. These nominal values use CODATA 2022 G.
+        follow the sites.
 
     Raises
     ------
@@ -123,7 +127,7 @@ def prism_field(bounds, xyz, *, density):
 
     Notes
     -----
-    Integrate :math:`G \rho / |x'-x|` over the prism. Differentiate
+    Integrate :math:`G \rho / |x'-x|` over the prism [1]_. Differentiate
     with respect to the observation point x. Near the source, use the
     alternating sum of corner primitives with principal arctangents
     and paired logarithmic limits. Very thin prisms can suffer subtractive
@@ -135,9 +139,12 @@ def prism_field(bounds, xyz, *, density):
 
     References
     ----------
-    Nagy, Papp and Benedek (2000), The gravitational potential and its
-    derivatives for the prism, Journal of Geodesy 74, 552-560,
-    doi:10.1007/s001900000116, with corrections (2002).
+    .. [1] Nagy, Papp and Benedek (2000), The gravitational potential and
+       its derivatives for the prism, Journal of Geodesy 74, 552-560,
+       doi:10.1007/s001900000116, with corrections (2002).
+    .. [2] NIST (2024). CODATA Recommended Values of the Fundamental
+       Physical Constants: 2022. SP 961, Newtonian constant of gravitation.
+       https://physics.nist.gov/cuu/pdf/wall_2022.pdf
 
     Examples
     --------
@@ -147,6 +154,9 @@ def prism_field(bounds, xyz, *, density):
     >>> bool(p.acceleration[2].magnitude > 0)
     True
     """
+    gravity = _gravitational_constant(
+        constants.G if gravitational_constant is None else gravitational_constant
+    )
     limits = _values(bounds, u.m)
     pos = _values(xyz, u.m)
     rho = _values(density, u.kg / u.m**3)
@@ -187,7 +197,7 @@ def prism_field(bounds, xyz, *, density):
         for j in range(3):
             if i != j:
                 h[on_plane, i, j] = h[on_plane, j, i] = 0
-    scale = constants.G.magnitude * rho
+    scale = gravity * rho
     shape = pos.shape[:-1]
     return PrismField(
         p.reshape(shape) * scale * _POT,
