@@ -13,6 +13,7 @@ from numbers import Real
 from types import MappingProxyType
 
 import numpy as np
+from pint.util import to_units_container
 
 from thegeodesy.metrology import u
 
@@ -55,8 +56,10 @@ class ConstantInfo:
 
     def __getstate__(self):
         # The application's Pint registry may lack our geodetic units.
+        # Preserve the exact powers, including fractions, independently
+        # of the registry and its display precision.
         return [
-            format(self.unit, "D")
+            to_units_container(self.unit)
             if entry.name == "unit"
             else getattr(self, entry.name)
             for entry in fields(self)

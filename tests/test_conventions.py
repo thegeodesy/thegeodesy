@@ -66,6 +66,17 @@ def test_earlier_constant_record_defaults_to_unspecified_conventions():
     assert ConstantCollection({"omega": restored})["omega"] == constants.omega
 
 
+def test_constant_record_keeps_fractional_unit_powers():
+    # A display string rounds 1/3 to six figures, changing the dimension.
+    unit = u.m ** (1 / 3) / u.s
+    original = ConstantInfo("Example", "Synthetic", "1", "estimated", 2.0, 0.1, unit)
+
+    restored = pickle.loads(pickle.dumps(original))
+
+    assert restored == original
+    assert ConstantCollection({"x": restored})["x"].m_as(unit) == 2.0
+
+
 def test_collections_keep_editions_and_units_separate():
     # Synthetic potential estimates with the same symbol in two editions.
     first = ConstantInfo(
