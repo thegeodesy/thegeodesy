@@ -8,6 +8,10 @@ import numpy as np
 from scipy import sparse
 
 
+class _ResponseOverflow(ValueError):
+    """A finite response became nonfinite during sparse propagation."""
+
+
 def _real(value):
     if hasattr(value, "units") or hasattr(value, "unit") or np.iscomplexobj(value):
         raise TypeError("Expected real numerical magnitudes without units")
@@ -146,7 +150,7 @@ def propagate_responses(size, *paths):
             if prior is not None:
                 response = prior + response
             if not np.isfinite(response.data).all():
-                raise ValueError("Nonfinite propagated response")
+                raise _ResponseOverflow("Nonfinite propagated response")
             result[key] = response.tocsr()
     return result
 
