@@ -1,8 +1,12 @@
-"""Numerical spherical harmonics with geocentric latitudes in radians."""
+"""Spherical harmonics, numerical integration and planar kernels.
+
+Geocentric latitudes are in radians and planar offsets are in metres.
+"""
 
 from ._coefficients import Harmonics, harmonic_index, harmonic_size
 from ._legendre import LegendreTerms, associated_legendre, legendre
 from ._longitude import longitude_count, longitude_synthesis, zonal_orders
+from ._planar import planar_kernel
 from ._synthesis import AngularField, synthesis
 from ._transforms import (
     Quadrature,
@@ -30,6 +34,7 @@ __all__ = [
     "legendre",
     "longitude_count",
     "longitude_synthesis",
+    "planar_kernel",
     "synthesis",
     "synthesis_adjoint",
     "zonal_orders",
