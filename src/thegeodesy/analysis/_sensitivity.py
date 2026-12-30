@@ -1,4 +1,4 @@
-"""Local propagation through the estimating equations of a Huber fit."""
+"""Local propagation through the estimating equations of a fit."""
 
 from dataclasses import dataclass, field
 from numbers import Integral
@@ -9,19 +9,8 @@ from ._linear import _EPS, _column_norms, _whiten, adjust_linear
 
 
 @dataclass(frozen=True, slots=True, eq=False)
-class HuberSensitivity:
-    """Local derivatives with the active Huber groups fixed.
-
-    Attributes
-    ----------
-    gain : ndarray of shape (p, n)
-        Change in each fitted parameter per unit change of an observation.
-    covariance : ndarray of shape (p, p)
-        First-order propagation of the supplied total covariance through
-        the fitted estimator, in products of parameter units. Large
-        perturbations can change the active groups. Use refitting to
-        investigate sampling behaviour in that case.
-    """
+class _Sensitivity:
+    """Observation gain and local design derivatives of a linear model."""
 
     gain: np.ndarray
     covariance: np.ndarray
@@ -65,6 +54,22 @@ class HuberSensitivity:
             np.outer(self._curvature_inverse[:, column], self._score)
             - self._parameters[column] * self.gain
         )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class HuberSensitivity(_Sensitivity):
+    """Local derivatives with the active Huber groups fixed.
+
+    Attributes
+    ----------
+    gain : ndarray of shape (p, n)
+        Change in each fitted parameter per unit change of an observation.
+    covariance : ndarray of shape (p, p)
+        First-order propagation of the supplied total covariance through
+        the fitted estimator, in products of parameter units. Large
+        perturbations can change the active groups. Use refitting to
+        investigate sampling behaviour in that case.
+    """
 
 
 def _check_smooth(radii, cutoff, rtol):
