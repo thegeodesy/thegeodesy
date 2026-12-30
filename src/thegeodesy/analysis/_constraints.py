@@ -10,6 +10,7 @@ from ._linear import (
     _array,
     _column_norms,
     _correlation,
+    _sensitivity_status,
 )
 
 
@@ -119,14 +120,21 @@ def constrained(a, y, c, constraints, allow_singular, allow_rank_deficient, rcon
 
     gain = (inverse[:, :n] - (inverse @ effects) @ source_gain[:, :n]) / std
     response = (gain * std) @ effects[:n]
+    # Permissive solver options can still yield ordinary full-rank GLS.
+    # Check both the input modes and the retained stochastic closures.
+    weighted = precision @ z
+    status = "unsupported"
+    if constraints is None and effects.shape[1] == n and rank == p and dof == n - p:
+        status = _sensitivity_status(z, weighted)
     return LinearAdjustment(
         parameters,
         gain,
         response @ response.T,
         y - a @ parameters,
-        precision @ z,
+        weighted,
         float(z @ z),
         rank,
         dof,
         null,
+        _sensitivity_status=status,
     )

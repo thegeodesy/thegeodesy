@@ -1,6 +1,6 @@
 """Dense least squares in the caller's numerical units."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 
 import numpy as np
 from scipy.linalg import solve_triangular
@@ -68,6 +68,85 @@ class LinearAdjustment:
     rank: int
     degrees_of_freedom: int
     null_space: np.ndarray
+    _sensitivity_status: str = field(default="unsupported", repr=False, kw_only=True)
+
+    def __setstate__(self, state):
+        # Earlier results ended at null_space, with no information about
+        # exact equations or discarded covariance modes.
+        if len(state) == 9:
+            state = (*state, "unsupported")
+        if len(state) != len(fields(self)) or state[-1] not in (
+            "regular",
+            "unsupported",
+            "underflow",
+        ):
+            raise ValueError("Invalid linear adjustment state")
+        for entry, value in zip(fields(self), state, strict=True):
+            object.__setattr__(self, entry.name, value)
+
+    def sensitivity(self):
+        """Return derivatives with respect to observations and design columns.
+
+        Returns
+        -------
+        LinearSensitivity
+            Observation gain, formal parameter covariance and access to
+            design derivatives at fixed observation covariance. Each
+            derivative uses the numerical units of the original fit.
+
+        Raises
+        ------
+        ValueError
+            Unless `adjust_linear` solved a full column rank problem
+            without constraints, with positive definite covariance and
+            all stochastic residual directions retained.
+        FloatingPointError
+            If a formal parameter variance is zero or subnormal, or
+            weighted residual underflow is detected. Rescale the units
+            of observations or parameters and repeat the adjustment.
+
+        Notes
+        -----
+        With correlated errors a weighted residual can vanish through
+        cancellation. Only subnormal entries and loss of the entire
+        score can be detected reliably in that case.
+
+        Examples
+        --------
+        Change the scale factors of two equally weighted readings.
+        At unit scales the fitted mean is 3. Increasing the first scale
+        changes the estimate twice as fast as increasing the second.
+
+        >>> from thegeodesy.analysis import adjust_linear
+        >>> fit = adjust_linear([[1], [1]], [2, 4])
+        >>> local = fit.sensitivity()
+        >>> local.gain.round(6).tolist()
+        [[0.5, 0.5]]
+        >>> local.design_gain(0).round(6).tolist()
+        [[-2.0, -1.0]]
+        """
+        from ._sensitivity import LinearSensitivity
+
+        if self._sensitivity_status == "unsupported":
+            raise ValueError(
+                "Design sensitivity requires an unconstrained full-rank fit "
+                "with positive definite covariance and all residual directions"
+            )
+        # Underflow here can erase a representable design response when
+        # multiplied by a large weighted residual.
+        if not np.all(self.covariance.diagonal() >= np.finfo(float).tiny):
+            raise FloatingPointError("Rescale the design to avoid variance underflow")
+        if self._sensitivity_status == "underflow":
+            raise FloatingPointError("Rescale to avoid weighted residual underflow")
+
+        covariance = self.covariance.copy()
+        return LinearSensitivity(
+            self.gain.copy(),
+            covariance,
+            covariance,
+            self.weighted_residuals.copy(),
+            self.parameters.copy(),
+        )
 
     @property
     def variance_factor(self):
@@ -119,6 +198,18 @@ class LinearAdjustment:
         return float(weights @ self.parameters), float(
             weights @ self.covariance @ weights
         )
+
+
+def _sensitivity_status(source, score, *, diagonal=False):
+    # A full-rank precision factor can map only the zero vector to zero.
+    # For independent observations this test applies to each row.
+    if np.any((score != 0) & (np.abs(score) < np.finfo(float).tiny)):
+        return "underflow"
+    if diagonal:
+        lost = np.any((score == 0) & (source != 0))
+    else:
+        lost = not np.any(score) and np.any(source)
+    return "underflow" if lost else "regular"
 
 
 def _check_values(value):
@@ -386,4 +477,7 @@ def adjust_linear(
         p,
         n - p,
         np.empty((p, 0)),
+        _sensitivity_status=_sensitivity_status(
+            residuals, weighted, diagonal=c.ndim == 1
+        ),
     )
