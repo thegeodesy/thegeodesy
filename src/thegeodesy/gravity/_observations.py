@@ -1,5 +1,6 @@
 """Signed first-order responses of gravitational observables."""
 
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import numpy as np
@@ -17,15 +18,16 @@ from ._tensor import harmonic_tensor
 class GravityObservables(NamedTuple):
     """Potential, inward radial acceleration, magnitude and Cartesian components.
 
-    All six vectors retain the same site order and source identities.
+    Unselected fields are None. Selected vectors retain the same site
+    order and source identities.
     """
 
-    potential: Quantity
-    inward: Quantity
-    magnitude: Quantity
-    x: Quantity
-    y: Quantity
-    z: Quantity
+    potential: Quantity | None
+    inward: Quantity | None
+    magnitude: Quantity | None
+    x: Quantity | None
+    y: Quantity | None
+    z: Quantity | None
 
 
 def _measured(value, unit):
@@ -56,13 +58,20 @@ def _dot(x, y):
     return np.einsum("ij,ij->i", x, y)
 
 
-def _project(potential, acceleration, radial, unit):
-    return [
-        potential,
-        -_dot(radial, acceleration),
-        _dot(unit, acceleration),
-        *acceleration.T,
-    ]
+def _selection(fields):
+    if fields is None:
+        return GravityObservables._fields
+    if isinstance(fields, (str, bytes)) or not isinstance(fields, Sequence):
+        raise TypeError("fields must be a sequence of field names")
+    names = tuple(fields)
+    if not all(isinstance(name, str) for name in names):
+        raise TypeError("Expected string field names")
+    if not names or len(set(names)) != len(names):
+        raise ValueError("Select at least one field without duplicates")
+    for name in names:
+        if name not in GravityObservables._fields:
+            raise ValueError(f"Unknown gravity observable {name!r}")
+    return names
 
 
 def harmonic_observables(
@@ -74,6 +83,7 @@ def harmonic_observables(
     omega=None,
     coefficient_modes=(),
     block_size=64,
+    fields=None,
 ):
     r"""Propagate signed errors to potential and acceleration at Cartesian sites.
 
@@ -97,22 +107,50 @@ def harmonic_observables(
         at most the nominal degree. Only specified errors are propagated.
     block_size : int, optional
         Maximum sites per harmonic summation block, default 64.
+    fields : sequence of str, optional
+        Select distinct names from "potential", "inward", "magnitude",
+        "x", "y" and "z". The default None selects all six. Use a
+        one-element tuple for a single observable.
 
     Returns
     -------
     GravityObservables
         Vectors of potential in m²/s², and inward radial acceleration,
         magnitude and Cartesian acceleration in m/s². Pint inputs are
-        exact. Shared and unresolved sources retain their identities.
+        exact. Unselected fields are None in the fixed return order.
+        Inward is positive towards the centre. Shared and unresolved
+        sources retain their identities.
+
+    Raises
+    ------
+    TypeError
+        If fields is a bare string or is not a sequence of strings.
+    ValueError
+        For empty, repeated or unknown fields, invalid sites or modes,
+        or zero acceleration at any site when magnitude is selected.
 
     Notes
     -----
-    Use the gradient for position effects on potential and the Cartesian
-    Hessian H for acceleration g. For radial unit vector e and radius r
-    the derivative of the inward component is
-    :math:`-e^T H-(g-(e^T g)e)^T/r`. Magnitude has derivative
-    :math:`g^T H/|g|` and requires non-zero acceleration. Parameter and
-    coefficient effects exclude rotation. All propagation is first order.
+    The gravitational term of degree :math:`n` in [1]_ has radial
+    dependence :math:`V_n \propto r^{-(n+1)}`. Its inward acceleration
+    is :math:`-\partial_r V_n=(n+1)V_n/r`. Include centrifugal potential
+    only when an angular rate is supplied.
+
+    Write :math:`g` and :math:`H` for the Cartesian gradient and Hessian
+    of the total potential. For position :math:`x` and radial unit vector
+    :math:`e=x/r`, the derivative of :math:`e` is :math:`(I-ee^T)/r`.
+    Thus the position derivative of :math:`-e^Tg` is
+    :math:`-e^T H-(g-(e^T g)e)^T/r`, even when :math:`g=0`. Only
+    magnitude requires non-zero acceleration, for its derivative
+    :math:`g^T H/|g|`. Parameter and coefficient effects exclude
+    rotation. All propagation is first order.
+
+    References
+    ----------
+    .. [1] Barthelmes, F. (2013). Definition of Functionals of the
+       Geopotential and Their Calculation from Spherical Harmonic Models.
+       GFZ STR 09/02, revised edition, equation (108).
+       https://icgem.gfz.de/docs/str-0902-revised.pdf
 
     Examples
     --------
@@ -125,7 +163,12 @@ def harmonic_observables(
     ...     gm=mass, reference_radius=6400*u.km)
     >>> round(float(field.inward.uncertainty.std.m_as(u.uGal)[0]), 6)
     9.765625
+    >>> pair = harmonic_observables(Harmonics([1], [0]), [0, 0, 6400]*u.km,
+    ...     gm=mass, reference_radius=6400*u.km, fields=("potential", "inward"))
+    >>> float(pair.inward.nominal.m_as(u.m/u.s**2)[0]), pair.magnitude
+    (9.765625, None)
     """
+    names = _selection(fields)
     sites = _measured(xyz, u.m)
     mass = _measured(gm, _GM)
     _, _, rate = _parameters(
@@ -146,47 +189,83 @@ def harmonic_observables(
     options = dict(
         gm=mass.nominal, reference_radius=reference_radius, block_size=block_size
     )
-    # Form the axes from Cartesian ratios. Reconstructing cos(pi/2)
-    # would couple an exactly transverse error to the radial measurement.
-    radial = points / radius[:, None]
-    east = np.column_stack((-y, x, np.zeros_like(x)))
-    east[horizontal == 0] = (0.0, 1.0, 0.0)
-    east /= np.where(horizontal == 0, 1.0, horizontal)[:, None]
-    frame = np.stack((radial, np.cross(radial, east), east), axis=1)
+    position_effects = bool(sites.responses)
+    potential_only = names == ("potential",)
+    if position_effects or not potential_only:
+        # Form the axes from Cartesian ratios. Reconstructing cos(pi/2)
+        # would couple an exactly transverse error to the radial measurement.
+        radial = points / radius[:, None]
+        east = np.column_stack((-y, x, np.zeros_like(x)))
+        east[horizontal == 0] = (0.0, 1.0, 0.0)
+        east /= np.where(horizontal == 0, 1.0, horizontal)[:, None]
+        frame = np.stack((radial, np.cross(radial, east), east), axis=1)
 
-    def evaluate(series):
+    def evaluate(series, *, cartesian):
         f = harmonic_field(series, *angles, **options)
+        if not cartesian:
+            return f.potential.m_as(_POT), None
         local = np.column_stack([item.m_as(_ACCEL) for item in f[1:]])
         return f.potential.m_as(_POT), np.einsum("nji,nj->ni", frame, local)
 
-    potential, gravitational = evaluate(coefficients)
-    total = potential + 0.5 * (rate * horizontal) ** 2
-    acceleration = gravitational.copy()
-    acceleration[:, :2] += rate**2 * points[:, :2]
-    norm = np.hypot(
-        np.hypot(acceleration[:, 0], acceleration[:, 1]), acceleration[:, 2]
+    potential, gravitational = evaluate(
+        coefficients, cartesian=position_effects or not potential_only
     )
-    if np.any(norm == 0):
-        raise ValueError("Acceleration magnitude is not differentiable at zero")
-    unit = acceleration / norm[:, None]
-    values = _project(total, acceleration, radial, unit)
-    values[2] = norm
+    total = potential + 0.5 * (rate * horizontal) ** 2
+    acceleration = None
+    if gravitational is not None:
+        acceleration = gravitational.copy()
+        acceleration[:, :2] += rate**2 * points[:, :2]
+    unit = None
+    if "magnitude" in names:
+        norm = np.hypot(
+            np.hypot(acceleration[:, 0], acceleration[:, 1]), acceleration[:, 2]
+        )
+        if np.any(norm == 0):
+            raise ValueError("Acceleration magnitude is not differentiable at zero")
+        unit = acceleration / norm[:, None]
 
-    h = harmonic_tensor(coefficients, *angles, omega=omega, **options).m_as(u.s**-2)
-    tensor = frame.swapaxes(-1, -2) @ h @ frame
-    tangent = acceleration + values[1][:, None] * radial
-    inward = -np.einsum("ni,nij->nj", radial, tensor) - tangent / radius[:, None]
-    magnitude = np.einsum("ni,nij->nj", unit, tensor)
-    slopes = [acceleration, inward, magnitude, *tensor.transpose(1, 0, 2)]
-    # Normalise the signed parameter responses before multiplying by
-    # the field. A common fractional GM error can then cancel exactly
-    # against the same fractional change in the coefficient series.
-    fractional = _fractional(mass)
-    mass_terms = _project(potential, gravitational, radial, unit)
-    paths = [
-        [(sites, _derivative(d)), (fractional, m[:, None])]
-        for d, m in zip(slopes, mass_terms, strict=True)
-    ]
+    def project(potential, vector, *, nominal=False):
+        result = {}
+        if "potential" in names:
+            result["potential"] = potential
+        if "inward" in names:
+            result["inward"] = -_dot(radial, vector)
+        if unit is not None:
+            result["magnitude"] = norm if nominal else _dot(unit, vector)
+        for i, axis in enumerate("xyz"):
+            if axis in names:
+                result[axis] = vector[:, i]
+        return result
+
+    values = project(total, acceleration, nominal=True)
+    paths = {name: [] for name in names}
+    if position_effects:
+        if "potential" in names:
+            paths["potential"].append((sites, _derivative(acceleration)))
+        if not potential_only:
+            h = harmonic_tensor(coefficients, *angles, omega=omega, **options).m_as(
+                u.s**-2
+            )
+            tensor = frame.swapaxes(-1, -2) @ h @ frame
+            if "inward" in names:
+                # Differentiating e = p/r contributes the tangential term.
+                tangent = acceleration + values["inward"][:, None] * radial
+                inward = (
+                    -np.einsum("ni,nij->nj", radial, tensor) - tangent / radius[:, None]
+                )
+                paths["inward"].append((sites, _derivative(inward)))
+            if unit is not None:
+                magnitude = np.einsum("ni,nij->nj", unit, tensor)
+                paths["magnitude"].append((sites, _derivative(magnitude)))
+            for i, axis in enumerate("xyz"):
+                if axis in names:
+                    paths[axis].append((sites, _derivative(tensor[:, i])))
+
+    # A common fractional GM error can cancel the opposite series error.
+    if mass.responses:
+        fractional = _fractional(mass)
+        for name, effect in project(potential, gravitational).items():
+            paths[name].append((fractional, effect[:, None]))
 
     for mode, error in coefficient_modes:
         if not isinstance(mode, Harmonics) or mode.degree > coefficients.degree:
@@ -194,13 +273,18 @@ def harmonic_observables(
         amplitude = _measured(error, u.dimensionless)
         if amplitude.nominal.shape or amplitude.nominal.magnitude != 0:
             raise ValueError("Expected a scalar zero-mean coefficient error")
-        effects = _project(*evaluate(mode), radial, unit)
-        for path, effect in zip(paths, effects, strict=True):
-            path.append((amplitude, effect[:, None]))
+        for name, effect in project(
+            *evaluate(mode, cartesian=not potential_only)
+        ).items():
+            paths[name].append((amplitude, effect[:, None]))
 
     return GravityObservables(
         *(
-            propagate(v * (_POT if i == 0 else _ACCEL), *paths[i])
-            for i, v in enumerate(values)
+            propagate(
+                values[name] * (_POT if name == "potential" else _ACCEL), *paths[name]
+            )
+            if name in values
+            else None
+            for name in GravityObservables._fields
         )
     )

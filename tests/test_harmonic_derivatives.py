@@ -148,3 +148,169 @@ def test_common_fractional_gm_and_series_error_cancel():
     for channel in result:
         assert not channel.uncertainty.missing
     assert mass.uncertainty.missing == ("scale",)
+
+
+@pytest.mark.parametrize("degree", [0, 2])
+@pytest.mark.parametrize(
+    "fields", [("potential",), ("inward",), ("inward", "potential")]
+)
+def test_selected_zonal_gradients(degree, fields):
+    # Pole, P2 node and a southern site at different orbital heights.
+    directions = np.array([[0, 0, 1], [1, 1, 1], [3, 4, -2]], dtype=float)
+    e = directions / np.linalg.norm(directions, axis=1)[:, None]
+    r = R + np.array([0, 1250, 450000])
+    points = r[:, None] * e
+    zonal = Harmonics([0, 0, 0, -0.001, 0, 0], np.zeros(6))
+    model = MODEL if degree == 0 else zonal
+
+    # Fully normalised P20 = sqrt(5) P2(t), t = z/r.
+    # For V = A r^-k P(t), inward = k V/r. Differentiating each
+    # radial power uses r grad(t) = z_hat - t e, even at a node.
+    t = e[:, 2]
+    k = degree + 1
+    scale = GM.magnitude / r * (R / r) ** degree
+    polynomial = np.ones_like(t)
+    angular = np.zeros_like(e)
+    if degree == 2:
+        scale *= -0.001 * np.sqrt(5)
+        polynomial = (3 * t**2 - 1) / 2
+        angular = 3 * t[:, None] * ([0, 0, 1] - t[:, None] * e)
+
+    for axis in np.eye(3):
+        offset = Quantity(0 * u.m, uncertainty=1)
+        xyz = Quantity.exact(points.ravel() * u.m) + offset * np.tile(axis, len(r))
+        result = harmonic_observables(
+            model,
+            xyz.to(u.km),
+            gm=GM.to(u.km**3 / u.s**2),
+            reference_radius=6400 * u.km,
+            fields=fields,
+            block_size=2,
+        )
+        for name, power, factor in (
+            ("potential", k, scale),
+            ("inward", k + 1, k * scale / r),
+        ):
+            value = getattr(result, name)
+            if name not in fields:
+                assert value is None
+                continue
+            slope = factor / r * ((angular - power * polynomial[:, None] * e) @ axis)
+            # Compare in units of the radial scale to allow round-off
+            # at zeros. A few dozen operations include angle conversion.
+            np.testing.assert_allclose(
+                value.nominal.magnitude / factor, polynomial, atol=2e-14, rtol=0
+            )
+            signed = value.covariance(offset).magnitude.ravel()
+            np.testing.assert_allclose((signed - slope) * r / factor, 0, atol=3e-14)
+
+
+def test_zero_field_and_signed_modes():
+    zero = Harmonics([0], [0])
+    sites = [R, 0, 0, 0, 0, R] * u.m
+    error = Quantity(0.0, uncertainty=1)
+    result = harmonic_observables(
+        zero,
+        sites,
+        gm=GM,
+        reference_radius=R * u.m,
+        fields=["potential", "inward"],
+        coefficient_modes=iter([(MODEL, -error)]),
+    )
+    assert result[2:] == (None,) * 4
+    for value, expected in ((result.potential, -10 * R), (result.inward, -10)):
+        np.testing.assert_array_equal(value.nominal.magnitude, 0)
+        np.testing.assert_allclose(
+            value.covariance(error).magnitude, expected, rtol=2e-15
+        )
+
+    # Rotation accelerates only the equatorial site.
+    for fields in (None, ("magnitude",)):
+        with pytest.raises(ValueError, match="magnitude"):
+            harmonic_observables(zero, sites, fields=fields, **KW)
+    rotating = harmonic_observables(zero, sites, fields=("inward",), **KW)
+    np.testing.assert_allclose(
+        rotating.inward.nominal.magnitude, [-R * (7e-5) ** 2, 0], rtol=2e-15
+    )
+
+
+def test_zero_acceleration_with_a_nonzero_position_response():
+    # In SI units at the equator, GM = omega = r = 1 gives
+    # inward = 1/r² - r = 0, but its derivative is -2/r³ - 1 = -3.
+    sites = Quantity([1, 0, 0] * u.m, uncertainty=[1, 0, 0])
+    options = dict(
+        gm=1 * u.m**3 / u.s**2, reference_radius=1 * u.m, omega=1 * u.rad / u.s
+    )
+    result = harmonic_observables(
+        MODEL, sites, fields=("potential", "inward"), **options
+    )
+
+    np.testing.assert_array_equal(result.inward.nominal.m_as(ACCEL), [0])
+    np.testing.assert_array_equal(result.potential.uncertainty.std.magnitude, [0])
+    np.testing.assert_array_equal(
+        result.inward.covariance(sites).m_as(ACCEL * u.m), [[-3, 0, 0]]
+    )
+    with pytest.raises(ValueError, match="magnitude"):
+        harmonic_observables(MODEL, sites, **options)
+
+
+def test_selection_and_default(monkeypatch):
+    xyz = Quantity([R, 0, 0] * u.m, uncertainty=[1, 0, 0])
+    full = harmonic_observables(MODEL, xyz, **KW)
+    assert full._fields == ("potential", "inward", "magnitude", "x", "y", "z")
+    assert all(isinstance(item, Quantity) for item in full)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unnecessary tensor evaluation")
+
+    monkeypatch.setattr("thegeodesy.gravity._observations.harmonic_tensor", unexpected)
+    selected = harmonic_observables(MODEL, xyz, fields=("potential",), **KW)
+    assert selected[1:] == (None,) * 5
+    assert not (selected.potential - full.potential).uncertainty.std.magnitude.any()
+    harmonic_observables(MODEL, xyz.nominal, fields=("inward",), **KW)
+
+
+def test_reordered_selection_keeps_cartesian_axes_and_signed_responses():
+    sites = Quantity([4500, -3300, 3600] * u.km, uncertainty=0.01)
+    full = harmonic_observables(FIELD, sites, **KW)
+    names = ("z", "magnitude", "x")
+    selected = harmonic_observables(FIELD, sites, fields=names, **KW)
+
+    for key, value, reference in zip(full._fields, selected, full, strict=True):
+        if key not in names:
+            assert value is None
+            continue
+        np.testing.assert_array_equal(
+            value.nominal.m_as(ACCEL), reference.nominal.m_as(ACCEL)
+        )
+        np.testing.assert_array_equal(
+            value.covariance(sites).m_as(ACCEL * u.km),
+            reference.covariance(sites).m_as(ACCEL * u.km),
+        )
+
+
+@pytest.mark.parametrize(
+    "fields", [(), ["inward", "inward"], ["radial"], "x", [1], {}, 1]
+)
+def test_invalid_fields(fields):
+    with pytest.raises((TypeError, ValueError)):
+        harmonic_observables(MODEL, [R, 0, 0] * u.m, fields=fields, **KW)
+
+
+@pytest.mark.parametrize(
+    "fields", [("potential",), ("inward",), ("potential", "inward")]
+)
+def test_selected_common_sources(fields):
+    scale = Quantity(0.0, name="scale")
+    sites = [R, 0, 0, 0, 0, R] * u.m
+    options = dict(KW, gm=(1 + scale) * GM, fields=fields)
+    shared = harmonic_observables(MODEL, sites, **options)
+    cancelled = harmonic_observables(
+        MODEL, sites, coefficient_modes=[(MODEL, -scale)], **options
+    )
+    for name in fields:
+        value = getattr(shared, name)
+        assert value.uncertainty.missing == ("scale",)
+        # Rotation differs between sites but is independent of GM.
+        assert not (value[0] - value[1]).uncertainty.missing
+        assert not getattr(cancelled, name).uncertainty.missing
