@@ -190,3 +190,18 @@ def test_conversion_origin_keeps_its_precision():
     assert restored.to(u.cm).nominal.magnitude.dtype == np.float32
     with pytest.raises(ValueError):
         scientific_record(Quantity.exact(1 * u.m**33))
+
+
+@pytest.mark.parametrize("invalid", [-1, 2**64, 1.0, True])
+def test_unsigned_magnitudes_are_checked_before_conversion(invalid):
+    from hashlib import sha256
+
+    raw = np.array([2**64 - 1, 1], dtype=np.uint64)
+    record = scientific_record(Quantity.from_responses(u.Quantity(raw, u.nm), {}))
+    del record["sha256"]
+    record["data"][1]["magnitude"][1] = invalid
+    raw_json = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    record["sha256"] = sha256(raw_json.encode()).hexdigest()
+
+    with pytest.raises(ValueError, match="integral magnitude"):
+        restore_record(record)
