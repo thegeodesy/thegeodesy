@@ -12,7 +12,8 @@ def level(x, values):
     return x[0] - values, np.ones((n, 1)), -np.eye(n)
 
 
-def test_level_with_shared_source():
+@pytest.mark.parametrize("cutoff", [1, {"c": 3, "a": 1, "b": 2}])
+def test_level_with_shared_source(cutoff):
     f = np.array([[1], [-1], [0], [2]])
     y = np.array([6.4, 10.6, 4.3, 1.1])
     fit = adjust_implicit_huber(
@@ -22,7 +23,7 @@ def test_level_with_shared_source():
         np.eye(4) + f @ f.T,
         shared=f,
         groups=list("aabc"),
-        cutoff=1,
+        cutoff=cutoff,
         rtol=1e-12,
         atol=1e-12,
     )

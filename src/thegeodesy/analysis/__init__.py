@@ -1,7 +1,7 @@
 """Numerical analysis of observations and their uncertainties."""
 
 from ._diagnostics import FaultDiagnostics, diagnose_linear
-from ._huber import HuberAdjustment, adjust_huber
+from ._huber import HuberAdjustment, adjust_huber, adjust_huber_observations
 from ._implicit import ConvergenceError, ImplicitAdjustment, adjust_implicit
 from ._implicit_huber import HuberImplicitAdjustment, adjust_implicit_huber
 from ._linear import LinearAdjustment, RankError, adjust_linear
@@ -23,6 +23,7 @@ __all__ = [
     "ObservationRow",
     "RankError",
     "adjust_huber",
+    "adjust_huber_observations",
     "adjust_implicit",
     "adjust_implicit_huber",
     "adjust_linear",
