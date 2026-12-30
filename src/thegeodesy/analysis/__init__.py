@@ -9,6 +9,7 @@ from ._linear_map import verify_linear_map
 from ._operators import ObservationOperator, ObservationRow
 from ._propagation import covariance_factor, cross_covariance, propagate_responses
 from ._sensitivity import HuberSensitivity, LinearSensitivity
+from ._variance import VarianceDesign, variance_design
 
 __all__ = [
     "ConvergenceError",
@@ -22,6 +23,7 @@ __all__ = [
     "ObservationOperator",
     "ObservationRow",
     "RankError",
+    "VarianceDesign",
     "adjust_huber",
     "adjust_huber_observations",
     "adjust_implicit",
@@ -31,5 +33,6 @@ __all__ = [
     "cross_covariance",
     "diagnose_linear",
     "propagate_responses",
+    "variance_design",
     "verify_linear_map",
 ]
