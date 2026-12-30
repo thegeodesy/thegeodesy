@@ -158,6 +158,28 @@ def test_factor_units():
         tide_response(field, gravity=G, h2=u.Quantity(np.ma.masked, u.percent))
 
 
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("value", [False, np.ma.array(1, mask=True), np.array(True)])
+def test_invalid_nested_factors(value):
+    field = degree_two_tide(np.eye(3)[None, ...] * R * u.m, MOON)
+
+    with pytest.raises(ValueError):
+        tide_response(field, gravity=G, k2=[[0, value, 0.3]])
+
+
+def test_factor_labels_are_not_unit_declarations():
+    pd = pytest.importorskip("pandas")
+    field = degree_two_tide(np.eye(3) * R * u.m, MOON)
+    factors = pd.Series([0.5, 0.6, 0.7], index=["unit", "units", "third"])
+
+    actual = tide_response(field, gravity=G, h2=factors)
+    expected = tide_response(field, gravity=G, h2=factors.to_numpy())
+
+    assert np.array_equal(
+        actual.displacement.magnitude, expected.displacement.magnitude
+    )
+
+
 def test_invalid_inputs():
     with pytest.raises(ValueError):
         love_shida(91 * u.deg)

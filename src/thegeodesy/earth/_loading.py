@@ -1,0 +1,163 @@
+"""Gravity response to a thin load on a spherical Earth."""
+
+from typing import NamedTuple
+
+import numpy as np
+
+from thegeodesy import u
+from thegeodesy.gravity._harmonics import _constant
+
+from ._tides import _response_factors
+
+
+def _load_constant(name, value, unit):
+    try:
+        number = _constant(value, unit)
+        # Pint permits conversions involving radians as a unit of one.
+        # Neither density nor G can contain an extra angular factor.
+        if u.Quantity(1, value.units).to_base_units().units != unit:
+            raise ValueError("Unexpected angular factor")
+        return number
+    except TypeError as exc:
+        raise TypeError(f"Supply {name} in the shared unit registry") from exc
+    except ValueError as exc:
+        raise ValueError(
+            f"Supply {name} as a finite positive scalar in {unit} or equivalent units"
+        ) from exc
+
+
+class SurfaceLoadResponse(NamedTuple):
+    """Downward gravity effects per unit load height, indexed by degree.
+
+    Attributes
+    ----------
+    degree : numpy.ndarray
+        Consecutive integer degrees starting at zero.
+    frame : str
+        Declared reference frame of the load Love numbers.
+    direct : pint.Quantity
+        Attraction of the sheet in m/s² per metre (s⁻²).
+    elastic : pint.Quantity
+        Change due to the induced potential and radial displacement in
+        m/s² per metre (s⁻²). Both arrays have the shape of `degree`.
+    """
+
+    degree: np.ndarray
+    frame: str
+    direct: u.Quantity
+    elastic: u.Quantity
+
+
+def surface_load_response(h_prime, k_prime, *, frame, density, gravitational_constant):
+    r"""Return the direct and elastic gravity effects of a surface load by degree.
+
+    Parameters
+    ----------
+    h_prime, k_prime : array_like or pint.Quantity
+        Load Love numbers for outward radial displacement and induced
+        potential, respectively. Supply two non-empty, equal-length vectors
+        of finite, unmasked real numbers. Supply plain numbers or a single
+        dimensionless quantity per vector from the shared registry. Extract
+        the quantity first if a labelled array wraps it. Boolean flags are
+        invalid. Index :math:`n` gives degree :math:`n`, starting at zero.
+    frame : str
+        Non-empty frame name without surrounding whitespace, for example
+        "CE" for the centre of mass of the solid Earth or "CM" for that of
+        the entire Earth system. Supply both vectors in this frame.
+    density : pint.Quantity
+        Finite positive scalar load density in kg/m³ or equivalent units.
+    gravitational_constant : pint.Quantity
+        Finite positive scalar Newtonian constant G in m³/(kg s²) or
+        equivalent units.
+
+    Returns
+    -------
+    SurfaceLoadResponse
+        Two downward-positive multipliers in s⁻² for each degree, with
+        the input shape and frame. Multiply each by a signed load height
+        coefficient of the same degree to obtain an acceleration. The
+        caller chooses the sign of any correction.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For missing or incompatible units, invalid frame, masked or
+        non-finite values, invalid shapes or non-positive density or G.
+        Neither constant may contain a residual angular factor.
+    FloatingPointError
+        If the calculation overflows or underflows.
+
+    Notes
+    -----
+    For a thin sheet at radius :math:`a`, the degree :math:`n` potential
+    per unit height is :math:`U_n=4\pi G\rho a/(2n+1)`. The symmetric
+    surface convention averages the inward attractions just outside and
+    inside the sheet, :math:`(n+1)U_n/a` and :math:`-nU_n/a`. The induced
+    exterior potential contributes :math:`(n+1)k'_n U_n/a`. Moving outwards
+    by :math:`h'_n U_n/g` in the background gravity gradient :math:`-2g/a`
+    supplies the other elastic term. Thus the two parts of the response are
+
+    .. math::
+
+        D_n = \frac{2\pi G\rho}{2n+1}, \qquad
+        E_n = D_n \left[2(n+1)k'_n-4h'_n\right].
+
+    Their sum is the multiplier in Sulzbach et al. [1]_, using spherical
+    gravity :math:`g=4\pi G a\bar{\rho}/3` for mean Earth density
+    :math:`\bar{\rho}` and the supplied load density :math:`\rho`.
+    Use the same harmonic normalisation for height and gravity. This
+    linear response applies at the load radius and excludes local height
+    effects.
+
+    Degree zero uses the supplied uniform-load response unchanged. The
+    caller controls the mean load. Degree one uses both numbers as
+    supplied in the declared frame [2]_. The frame name records the
+    convention. The caller ensures consistency of the two vectors.
+
+    References
+    ----------
+    .. [1] Sulzbach, R. et al. (2022). Modeling gravimetric signatures of
+       third-degree ocean tides and their detection in superconducting
+       gravimeter records. Journal of Geodesy 96, 35, section 5, equation (8).
+       https://doi.org/10.1007/s00190-022-01609-w
+    .. [2] Blewitt, G. (2003). Self-consistency in reference frames, geocenter
+       definition, and surface loading of the solid Earth. Journal of
+       Geophysical Research 108(B2), 2103, equation (17) and Table 1.
+       https://doi.org/10.1029/2002JB002082
+
+    Examples
+    --------
+    Apply synthetic degree-one numbers to a positive 3 cm coefficient.
+
+    >>> from thegeodesy import u
+    >>> from thegeodesy.conventions import iers2010
+    >>> from thegeodesy.earth import surface_load_response
+    >>> response = surface_load_response(
+    ...     [0, -0.25], [0, 0], frame="CE", density=1027 * u.kg / u.m**3,
+    ...     gravitational_constant=iers2010.G,
+    ... )
+    >>> effect = (response.direct[1] + response.elastic[1]) * (3 * u.cm)
+    >>> print(f"{effect.m_as(u.uGal):.6f} µGal")
+    0.861360 µGal
+    """
+    if not isinstance(frame, str) or not frame or frame.strip() != frame:
+        raise ValueError("Supply a reference frame for the load Love numbers")
+
+    with np.errstate(all="raise"):
+        h = _response_factors(h_prime)
+        k = _response_factors(k_prime)
+        if h.ndim != 1 or not h.size or h.shape != k.shape:
+            raise ValueError(
+                "Supply non-empty vectors h_prime and k_prime of equal length"
+            )
+
+        rho = _load_constant("density", density, u.kg / u.m**3)
+        G = _load_constant(
+            "gravitational_constant", gravitational_constant, u.m**3 / (u.kg * u.s**2)
+        )
+
+        degree = np.arange(h.size)
+        direct = 2 * np.pi / (2 * degree + 1) * G * rho
+        elastic = direct * (2 * (degree + 1) * k - 4 * h)
+
+    return SurfaceLoadResponse(degree, frame, direct / u.s**2, elastic / u.s**2)
