@@ -220,13 +220,17 @@ def _check_values(value):
         _real(value)
 
 
-def _array(value, name, ndim):
+def _array(value, name, ndim, *, allow_empty=False):
     _check_values(value)
     raw = np.asarray(value)
     if raw.dtype.kind not in "fiu":
         raise TypeError(f"Expected real numerical {name}")
     array = np.asarray(raw, dtype=float)
-    if array.ndim not in ndim or not array.size or not np.isfinite(array).all():
+    if (
+        array.ndim not in ndim
+        or (not allow_empty and not array.size)
+        or not np.isfinite(array).all()
+    ):
         raise ValueError(f"Check dimensions and finite values of {name}")
     return array
 
