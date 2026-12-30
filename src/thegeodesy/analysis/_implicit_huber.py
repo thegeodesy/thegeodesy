@@ -189,9 +189,10 @@ def adjust_implicit_huber(
     groups : sequence of str or int, optional
         One label per observation, including fixed arguments. Repeated
         labels share one weight. Default to one group per row.
-    cutoff : float or array_like, default 1.345
+    cutoff : float, array_like or mapping, default 1.345
         Positive dimensionless threshold, scalar or in group order of
-        first appearance. Select thresholds for vector groups explicitly.
+        first appearance. A mapping must cover the distinct group labels
+        exactly. Select thresholds for vector groups explicitly.
     shared : array_like of shape (n, k), optional
         Signed responses F to Gaussian unit sources already in C. Require
         C - FFᵀ positive semidefinite and block diagonal by group.

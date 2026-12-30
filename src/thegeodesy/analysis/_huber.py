@@ -29,6 +29,10 @@ def _partition(groups, n, cutoff):
     keys = tuple(dict.fromkeys(labels))
     numbers = {g: i for i, g in enumerate(keys)}
     index = np.array([numbers[g] for g in labels])
+    if isinstance(cutoff, Mapping):
+        if not all(map(_valid_label, cutoff)) or set(cutoff) != set(keys):
+            raise ValueError("Supply cutoff keys matching the group labels exactly")
+        cutoff = [_array(cutoff[key], "cutoff", (0,)).item() for key in keys]
     c = _array(cutoff, "cutoff", (0, 1))
     if not c.ndim:
         c = np.full(len(keys), c)
@@ -108,6 +112,7 @@ class _Problem:
     column_scales: np.ndarray | None
     rtol: float
     max_iterations: int
+    independent: np.ndarray | None
 
     def system(self):
         """Append the Gaussian source equations below the whitened data."""
@@ -227,13 +232,14 @@ class HuberAdjustment:
         groups = [self.groups[i] for i in p.index]
         return np.stack(
             [
-                adjust_huber(
+                _adjust_huber(
                     p.design,
                     row,
                     p.covariance,
                     groups=groups,
                     cutoff=p.cutoff,
                     shared=p.shared if p.shared.shape[1] else None,
+                    independent=p.independent,
                     column_scales=p.column_scales,
                     max_iterations=p.max_iterations,
                     rtol=p.rtol,
@@ -299,12 +305,15 @@ class HuberAdjustment:
         omitted = self.groups.index(group)
         keep = p.index != omitted
         c = p.covariance
-        return adjust_huber(
+        return _adjust_huber(
             p.design[keep],
             p.observations[keep],
             c[keep] if c.ndim == 1 else c[np.ix_(keep, keep)],
             groups=[self.groups[i] for i in p.index[keep]],
             shared=p.shared[keep] if p.shared.shape[1] else None,
+            independent=None
+            if p.independent is None
+            else p.independent[np.ix_(keep, keep)],
             cutoff=np.delete(p.cutoff, omitted),
             column_scales=p.column_scales,
             max_iterations=p.max_iterations,
@@ -342,9 +351,10 @@ def adjust_huber(
         The default gives each row its own group. Group by physical
         failure mechanism. One group for all data without shared effects
         leaves the least-squares estimate unchanged.
-    cutoff : float or array_like, default 1.345
+    cutoff : float, array_like or mapping, default 1.345
         Positive dimensionless threshold, scalar or one per group in
-        first appearance order. The scalar default is a tuning choice
+        first appearance order. A mapping must give one threshold for every
+        distinct label and no others. The scalar default is a tuning choice
         for individual readings. Choose thresholds for the dimensions
         of vector groups separately.
     max_iterations : int, default 200
@@ -400,15 +410,49 @@ def adjust_huber(
     >>> fit.parameters.round(6).tolist()
     [1.333333]
     """
+    return _adjust_huber(
+        design,
+        observations,
+        covariance,
+        groups=groups,
+        cutoff=cutoff,
+        shared=shared,
+        independent=None,
+        max_iterations=max_iterations,
+        rtol=rtol,
+        rcond=rcond,
+        column_scales=column_scales,
+    )
+
+
+def _adjust_huber(
+    design,
+    observations,
+    covariance,
+    *,
+    groups,
+    cutoff,
+    shared,
+    independent,
+    max_iterations,
+    rtol,
+    rcond,
+    column_scales,
+):
+    """Fit with total covariance and optionally a separate residual covariance."""
     _settings(max_iterations, rtol)
     a, y, c, rcond = _inputs(design, observations, covariance, rcond)
     n, p = a.shape
     keys, index, limits = _partition(groups, n, cutoff)
     with np.errstate(over="raise", invalid="raise"):
-        noise, effects = _noise(c, shared, index)
+        if independent is None:
+            noise, effects = _noise(c, shared, index)
+        else:
+            # With labelled sources we know the residual covariance before
+            # adding F Fᵀ. Test group independence at the residual scale.
+            noise, _ = _noise(independent, None, index)
+            effects = shared
     lower = _cholesky(noise)
-    if column_scales is not None:
-        adjust_linear(a, y, c, rcond=rcond, column_scales=column_scales)
     problem = _Problem(
         a.copy(),
         y.copy(),
@@ -421,14 +465,41 @@ def adjust_huber(
         None if column_scales is None else np.array(column_scales, copy=True),
         rtol,
         max_iterations,
+        independent,
     )
-    matrix = problem.system()
     k = effects.shape[1]
+    if independent is not None and n == p:
+        # A full-rank square design interpolates y. This attains zero
+        # loss with z = 0 regardless of how large the responses are.
+        exact = adjust_linear(a, y, rcond=rcond, column_scales=column_scales)
+        return HuberAdjustment(
+            exact.parameters,
+            exact.residuals,
+            np.zeros(k),
+            keys,
+            np.zeros(len(keys)),
+            np.ones(len(keys)),
+            0.0,
+            1,
+            problem,
+        )
+    if column_scales is not None:
+        # A separately resolved noise model can have a singular rounded
+        # total covariance even when each measurement block has full rank.
+        scale_covariance = c if independent is None else noise
+        adjust_linear(a, y, scale_covariance, rcond=rcond, column_scales=column_scales)
+    matrix = problem.system()
+    system_rcond = rcond
+    if independent is not None:
+        # A source almost parallel to the design can lose the curvature
+        # from its unit penalty. Keep a six-bit margin above the
+        # inner-product rounding scale for squared singular values.
+        system_rcond = max(rcond, np.sqrt(64 * matrix.shape[0] * _EPS))
     values = np.concatenate((_whiten(lower, y), np.zeros(k)))
     previous = np.ones(len(keys))
     for iteration in range(1, max_iterations + 1):
         var = np.concatenate((1 / previous[index], np.ones(k)))
-        fit = adjust_linear(matrix, values, var, rcond=rcond)
+        fit = adjust_linear(matrix, values, var, rcond=system_rcond)
         x, z = fit.parameters[:p], fit.parameters[p:]
         residuals = y - a @ x
         radii, weights, objective = _loss(fit.residuals[:n], index, limits)
@@ -446,3 +517,144 @@ def adjust_huber(
             )
         previous = weights
     raise ConvergenceError(max_iterations, "Huber")
+
+
+def adjust_huber_observations(
+    design,
+    observations,
+    *,
+    groups,
+    sources=(),
+    cutoff=1.345,
+    max_iterations=200,
+    rtol=1e-10,
+    rcond=None,
+    column_scales=None,
+):
+    r"""Fit labelled observations with signed shared uncertainty responses.
+
+    Parameters
+    ----------
+    design : array_like of shape (n, p)
+        Rows in observation order, mapping parameters to the nominal
+        unit of the observations.
+    observations : thegeodesy.data.ObservationVector
+        Unmasked measurements with known covariance. To exclude rows,
+        pass the active vector and subset the design and groups together.
+    groups : mapping
+        Exactly one integer or nonempty string without outer whitespace
+        per observation ID. Mapping order is immaterial.
+    sources : ordered iterable of thegeodesy.metrology.Source, optional
+        Distinct known sources present in the measurements. Each supplies
+        its original signed columns in order. By default none are shared.
+    cutoff : float, array_like or mapping, default 1.345
+        Positive dimensionless limits as in `adjust_huber`. Group order
+        follows first appearance in the observation vector.
+    max_iterations, rtol, rcond, column_scales : optional
+        Iteration and rank controls as in `adjust_huber`. With shared
+        sources the augmented fit also checks numerical separation of
+        the fitted parameters and the source amplitudes.
+
+    Returns
+    -------
+    HuberAdjustment
+        Residuals in nominal units and standardised offsets in the
+        requested source and column order. Use nominal units for refits.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For invalid labels, masks, sources or numerical inputs, including
+        residual covariance that is not positive definite within groups
+        or has correlations between groups.
+    RankError
+        If the design or the augmented weighted system loses rank.
+    ConvergenceError
+        If the iteration limit is reached.
+
+    Notes
+    -----
+    Independent standardised source coordinates have identity covariance,
+    so concatenating their responses F contributes F Fᵀ to the total
+    covariance. Form the residual covariance directly from the remaining
+    responses to avoid subtracting nearly equal matrices. Each shared
+    source then enters the model exactly once, with a unit Gaussian penalty.
+    Select sources by identity. Equal display names need not identify the
+    same error. The caller decides which observations share a possible
+    fault and must keep dependent observations in the same group after
+    accounting for the selected shared effects.
+
+    With shared sources and a square full-rank design, the solution
+    :math:`x=A^{-1}y` and zero source offsets give zero loss. For an
+    overdetermined fit with k shared columns, require each relative
+    singular value of the scaled weighted system to exceed
+    :math:`8\sqrt{(n+k)\epsilon}`, where ε is binary64 machine
+    epsilon. This allows a factor of 64 above the rounding
+    scale of an inner product in the curvature. Near this limit the
+    fitted parameters and source offsets can still lose precision.
+    Gaussian diagnostics require a numerically positive definite total
+    covariance.
+
+    Examples
+    --------
+    Four synthetic readings have a common zero error. Assign a lower
+    cutoff to the final reading using its group label.
+
+    >>> from thegeodesy import u
+    >>> from thegeodesy.analysis import adjust_huber_observations
+    >>> from thegeodesy.data import ObservationVector
+    >>> from thegeodesy.metrology import Quantity
+    >>> zero = Quantity(0 * u.mm, uncertainty=2, name="zero")
+    >>> readings = Quantity([1, 1, 1, 9] * u.mm, uncertainty=1) + zero
+    >>> rows = ObservationVector(["a", "b", "c", "d"], readings)
+    >>> fit = adjust_huber_observations(
+    ...     [[1]] * 4, rows, groups={"d": 4, "b": 2, "c": 3, "a": 1},
+    ...     sources=tuple(zero.responses), cutoff={4: 1, 3: 2, 2: 2, 1: 2},
+    ... )
+    >>> round(float(fit.parameters[0]), 6)
+    1.333333
+    """
+    from thegeodesy.data import ObservationVector
+    from thegeodesy.metrology import Quantity, Source
+
+    if not isinstance(observations, ObservationVector):
+        raise TypeError("Supply an ObservationVector")
+    if any(observations.mask):
+        raise ValueError("Use active observations with matching design and groups")
+    if not isinstance(groups, Mapping):
+        raise TypeError("Supply groups keyed by observation ID")
+    if set(groups) != set(observations.ids):
+        raise ValueError("Group keys must match observation IDs exactly")
+    labels = tuple(groups[key] for key in observations.ids)
+
+    values = observations.values
+    if isinstance(sources, str | bytes | Mapping | Set) or np.ma.isMaskedArray(sources):
+        raise TypeError("Supply an ordered sequence of sources")
+    sources = tuple(sources)
+    if not all(isinstance(source, Source) for source in sources):
+        raise TypeError("Expected Source objects")
+    if len(set(sources)) != len(sources):
+        raise ValueError("Supply distinct sources")
+    shared = independent = None
+    if sources:
+        responses = values.responses
+        if any(source not in responses or not source.known for source in sources):
+            raise ValueError("Shared sources must be present and known")
+        shared = np.hstack([responses.pop(source).toarray() for source in sources])
+        remaining = Quantity.from_responses(values.nominal, responses)
+        independent = remaining.covariance(remaining).magnitude
+    covariance = values.covariance(values).magnitude
+
+    return _adjust_huber(
+        design,
+        values.nominal.magnitude,
+        covariance,
+        groups=labels,
+        cutoff=cutoff,
+        shared=shared,
+        independent=independent,
+        max_iterations=max_iterations,
+        rtol=rtol,
+        rcond=rcond,
+        column_scales=column_scales,
+    )

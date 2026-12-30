@@ -160,8 +160,18 @@ def _score_root(matrix, residual, index, weights):
 
 def _sensitivity(fit):
     problem = fit._problem
-    _check_smooth(fit.radii, problem.cutoff, problem.rtol)
     n, p = problem.design.shape
+    if problem.independent is not None and n == p:
+        # Exact interpolation has zero score and gain A⁻¹. Propagate
+        # both parts separately, even if their sum has lost precision.
+        gain = np.linalg.inv(problem.design)
+        noise = gain @ problem.lower
+        response = gain @ problem.shared
+        covariance = noise @ noise.T + response @ response.T
+        return HuberSensitivity(
+            gain, covariance, covariance.copy(), np.zeros(n), fit.parameters.copy()
+        )
+    _check_smooth(fit.radii, problem.cutoff, problem.rtol)
     white = _whiten(problem.lower, fit.residuals - problem.shared @ fit.source_offsets)
     system = problem.system()
 
