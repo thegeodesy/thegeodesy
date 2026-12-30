@@ -141,12 +141,17 @@ def _restore_unit(tokens):
 def _restore_state(data, *, original=False):
     unit = _restore_unit(data["unit"])
     magnitude = data["magnitude"]
-    if type(magnitude) not in (float, int):
-        magnitude = _numbers(magnitude)
     # Preserve the precision at which a conversion was originally evaluated.
     dtype = _DTYPES[data["dtype"]]
-    if np.asarray(magnitude).dtype.kind not in "iu" and dtype.kind in "iu":
-        raise ValueError("Invalid integral magnitude")
+    if dtype.kind in "iu":
+        # Inspect JSON integers before array inference can promote a small
+        # change and a large unsigned level to binary64 and lose low bits.
+        bounds = np.iinfo(dtype)
+        items = magnitude if isinstance(magnitude, list) else (magnitude,)
+        if not all(type(n) is int and bounds.min <= n <= bounds.max for n in items):
+            raise ValueError("Invalid integral magnitude")
+    elif type(magnitude) not in (float, int):
+        magnitude = _numbers(magnitude)
     magnitude = np.asarray(magnitude, dtype=dtype)
     effects = []
     for item in data["effects"]:
