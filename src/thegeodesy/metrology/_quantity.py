@@ -325,6 +325,19 @@ class Quantity:
             effects[source] = matrix
         return cls._from(nominal, effects)
 
+    def _with_displayed_nominal(self, value):
+        """Keep an estimate evaluated in display units with its source basis."""
+        if self._origin is None or value.units != self._value.units:
+            raise ValueError("Expected an estimate in the converted unit")
+        # Do not recover the displayed estimate by converting back.
+        # For instance, 2e-14 °C and 0 °C can round to the same kelvin.
+        original = self._origin.with_nominal(value)
+        if u.Quantity(0.0, value.units).m_as(original.original_unit) == 0 and np.any(
+            (value.magnitude != 0) & (original._value.magnitude == 0)
+        ):
+            raise FloatingPointError("Nonzero displayed estimate rounds to zero")
+        return self._from(value, self._effects, origin=original)
+
     def with_nominal(self, value):
         """Replace the estimate after a fit without changing its error model.
 
@@ -437,6 +450,8 @@ class Quantity:
         Converting or selecting values preserves this unit. Arithmetic
         creates a new result with its own unit. Use the original unit to
         combine signed responses before converting the result for display.
+        A nominal estimate calculated in display units can lose precision
+        on conversion to this basis.
 
         Examples
         --------
@@ -503,13 +518,14 @@ class Quantity:
         )
 
     def __getitem__(self, key):
-        if self._origin is not None:
-            return self._origin[key].to(self._value.units)
         value = self._value[key]
         indices = np.atleast_1d(np.arange(self._value.size)[key])
         if value.ndim > 1 or not value.size:
             raise ValueError("Expected a scalar or nonempty vector selection")
-        return self._from(value, {s: m[indices] for s, m in self._effects.items()})
+        origin = None if self._origin is None else self._origin[key]
+        return self._from(
+            value, {s: m[indices] for s, m in self._effects.items()}, origin=origin
+        )
 
     def _binary(self, other, op):
         other = other if isinstance(other, Quantity) else Quantity.exact(other)
