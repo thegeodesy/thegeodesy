@@ -1,10 +1,9 @@
 """Versioned data-only exchange of observations, geometry and measurements."""
 
 import json
-import math
 import os
 from collections.abc import Mapping
-from dataclasses import fields
+from dataclasses import fields, replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -38,6 +37,7 @@ from thegeodesy.referencing.stations import (
 
 from ._datasets import DatasetFile, DatasetManifest
 from ._observations import ObservationVector
+from ._record_units import conversion_registry, ordered_units, restore_unit, unit_record
 from .spatial import LocatedObservations
 
 __all__ = ["load_record", "restore_record", "save_record", "scientific_record"]
@@ -69,14 +69,6 @@ _DTYPES = {
         np.dtype, ("f2", "f4", "f8", "i1", "i2", "i4", "i8", "u1", "u2", "u4", "u8")
     )
 }
-_UNITS = {
-    u.get_name(name): u.Unit(name)
-    for name in (
-        "km m cm mm um nm ft s ms us ns minute hour day year Hz rad deg arcmin "
-        "arcsec mas Gal mGal uGal nGal Eotvos mE uE gpu Pa hPa kPa mmHg K degC "
-        "delta_degC percent ppm ppb kg g A mol cd count"
-    ).split()
-}
 
 
 def _json(obj):
@@ -87,9 +79,9 @@ def _checksum(data):
     return sha256(_json(data).encode("ascii")).hexdigest()
 
 
-def _state(state):
-    unit = dict(state.nominal.units._units)
-    _restore_unit(unit)
+def _state(state, *, display_unit=None):
+    other = display_unit if state.origin is None else state.origin.nominal.units
+    unit = unit_record(state.nominal.units, other=other)
     dtype = state.nominal.magnitude.dtype.name
     if dtype not in _DTYPES:
         raise ValueError("Unsupported nominal dtype")
@@ -108,13 +100,90 @@ def _state(state):
                 indptr=effect.indptr.tolist(),
             )
         )
+    origin = None
+    if state.origin is not None:
+        origin = _state(state.origin, display_unit=state.nominal.units)
     return dict(
         unit=unit,
         dtype=dtype,
         magnitude=state.nominal.magnitude.tolist(),
         effects=effects,
-        origin=None if state.origin is None else _state(state.origin),
+        origin=origin,
     )
+
+
+def _ordered_conversion(data):
+    """Only extended products need replay independent of factor order caches."""
+    origin = data["origin"]
+    if origin is None:
+        return False
+    units = origin["unit"], data["unit"]
+    return any(isinstance(x, list) for x in units) and any(len(x) > 1 for x in units)
+
+
+def _matches_conversion(original, current, source, target):
+    """Check the signed derivative and both legal nominal evaluation paths."""
+    registry = conversion_registry()
+    a, b = source._units, target._units
+    if source == target:
+        return False
+    if source.dimensionless and target.dimensionless:
+        angles = [
+            u.Quantity(1, unit).to_base_units().units == u.rad
+            for unit in (source, target)
+        ]
+        if angles[0] != angles[1]:
+            return False
+
+    def increment(unit):
+        if unit.is_compatible_with(u.K):
+            return (u.Quantity(1, unit) - u.Quantity(0, unit)).units._units
+        return unit._units
+
+    slope = float(registry.convert(1.0, increment(source), increment(target)))
+    if tuple(original._effects) != tuple(current._effects) or any(
+        (matrix * slope != current._effects[key]).nnz
+        for key, matrix in original._effects.items()
+    ):
+        return False
+    x, y = original.nominal.magnitude, current.nominal.magnitude
+    forward = registry.convert(x, a, b)
+    if forward.dtype == y.dtype and np.array_equal(forward, y):
+        return True
+    reverse = registry.convert(y, b, a)
+    return (
+        np.array_equal(reverse, x)
+        and reverse.dtype == x.dtype
+        and not (registry.convert(0.0, b, a) == 0 and np.any((y != 0) & (x == 0)))
+    )
+
+
+def _quantity_record(value):
+    data = _state(QuantityState.capture(value))
+    if _ordered_conversion(data):
+        original = value._origin
+        source, target = original.nominal.units, value.nominal.units
+        if not _matches_conversion(original, value, source, target):
+            source, target = ordered_units(source, target)
+            if not _matches_conversion(original, value, source, target):
+                raise ValueError("Inconsistent conversion origin")
+            data["origin"]["unit"] = unit_record(source, other=target)
+            data["unit"] = unit_record(target, other=source)
+    return data
+
+
+def _restore_quantity(data, registry):
+    if not _ordered_conversion(data):
+        return _restore_state(data).restore(registry)
+    state = _restore_state(data, extended=True)
+    # Validate both sparse bases in the enclosing record transaction.
+    original = state.origin.restore(registry)
+    current = replace(state, origin=None).restore(registry)
+    if not _matches_conversion(
+        original, current, original.nominal.units, current.nominal.units
+    ):
+        raise ValueError("Inconsistent conversion origin")
+    return Quantity._from(current.nominal, current._effects, origin=original)
 
 
 def _numbers(data, *, integral=False):
@@ -124,22 +193,8 @@ def _numbers(data, *, integral=False):
     return np.asarray(data, dtype=np.int64 if integral else None)
 
 
-def _restore_unit(tokens):
-    unit = u.dimensionless
-    for name, power in tokens.items():
-        if (
-            name not in _UNITS
-            or type(power) not in (float, int)
-            or not math.isfinite(power)
-            or abs(power) > 32
-        ):
-            raise ValueError("Invalid exchange unit")
-        unit *= _UNITS[name] ** power
-    return unit
-
-
-def _restore_state(data, *, original=False):
-    unit = _restore_unit(data["unit"])
+def _restore_state(data, *, original=False, extended=False):
+    unit = restore_unit(data["unit"], extended=extended)
     magnitude = data["magnitude"]
     # Preserve the precision at which a conversion was originally evaluated.
     dtype = _DTYPES[data["dtype"]]
@@ -176,7 +231,7 @@ def _restore_state(data, *, original=False):
     if origin is not None:
         if original:
             raise ValueError("Nested conversion origin")
-        origin = _restore_state(origin, original=True)
+        origin = _restore_state(origin, original=True, extended=extended)
     return QuantityState(u.Quantity(magnitude, unit), tuple(effects), origin)
 
 
@@ -189,7 +244,7 @@ def _encode(value):
             raise TypeError("Expected a JSON scalar at binary64 precision or lower")
         return _encode(item)
     if isinstance(value, Quantity):
-        return ["quantity", _state(QuantityState.capture(value))]
+        return ["quantity", _quantity_record(value)]
     if isinstance(value, Epoch):
         return ["epoch", epoch_record(value)]
     if isinstance(value, Ellipsoid):
@@ -240,7 +295,7 @@ def _decode(node, registry):
     if tag == "epoch":
         return restore_epoch(data)
     if tag == "quantity":
-        return _restore_state(data).restore(registry)
+        return _restore_quantity(data, registry)
     if tag == "ellipsoid":
         name, body, metres, flattening = data
         return Ellipsoid(name, body, metres * u.m, flattening)
@@ -275,7 +330,9 @@ def scientific_record(value):
         DatasetFile or DatasetManifest. Combine these in lists, tuples or
         text-keyed mappings with finite JSON scalars. Mapping order has no meaning.
         Use explicit IDs for observation order. Use the shared registry's
-        geodetic units and their products. Unsupported units raise ValueError.
+        geodetic units and their products, including scaled pressure units,
+        ratios and rational powers. Use ``count`` for counts. The ambiguous
+        labels ``ct`` and ``ph`` are unsupported.
 
     Returns
     -------
@@ -284,6 +341,25 @@ def scientific_record(value):
         It contains nominal values, original units, sparse signed responses
         and conversion origins. It embeds the supplied data and never
         resolves paths or downloads resources.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For unsupported values, units or powers, or non-finite data.
+
+    Notes
+    -----
+    Legacy records retain their numeric powers and checksums. The extended
+    form preserves factor order on either side of a conversion when sorting
+    JSON keys would change it. Both sides of an extended conversion obey
+    the same bounds. Mapping members are read in sorted key order. It carries a factor per named unit in the
+    metre-kilogram-second system and an offset for absolute temperatures.
+    Offsets apply to nominal values only. Use temperature differences in
+    extended unit products. Powers have magnitude at most 32. In the
+    extended form they must correspond to reduced fractions with
+    denominators up to 64, without rounding the supplied power. The
+    product of scale changes in either direction, counting each change
+    by its larger ratio, cannot exceed 1e120.
 
     Examples
     --------
@@ -295,6 +371,17 @@ def scientific_record(value):
     >>> y = restore_record(saved)["height"]
     >>> float((y.to(u.mm) - x).uncertainty.std.magnitude)
     0.0
+
+    A synthetic reciprocal pressure coefficient retains its original
+    unit when displayed per pascal.
+
+    >>> coefficient = Quantity(2 * u.uGal / u.mbar, uncertainty=0.5)
+    >>> saved = scientific_record(coefficient.to(u.uGal / u.Pa))
+    >>> restored = restore_record(saved)
+    >>> restored.original_unit == u.uGal / u.mbar
+    True
+    >>> float(restored.nominal.magnitude), float(restored.uncertainty.std.magnitude)
+    (0.02, 0.005)
     """
     payload = {"kind": "thegeodesy.scientific", "version": 1, "data": _encode(value)}
     return {**payload, "sha256": _checksum(payload)}
@@ -315,6 +402,8 @@ def restore_record(record, *, sources=None):
     -------
     object
         Reconstructed values with units, masks, epochs and source identities.
+        Named unit factors and offsets must agree with the shared registry.
+        Unit expressions in a record are never evaluated.
 
     Raises
     ------

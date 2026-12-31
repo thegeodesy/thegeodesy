@@ -1,4 +1,6 @@
-"""Lower layers of the U.S. Standard Atmosphere, 1976."""
+"""Reference pressure and the lower U.S. Standard Atmosphere, 1976."""
+
+from typing import NamedTuple
 
 import numpy as np
 
@@ -32,6 +34,189 @@ _PRESSURE[1:] = _PRESSURE[0] * np.cumprod(
     _pressure_ratio(np.diff(_BASE), _TEMPERATURE[:-1], _LAPSE[:-1])
 )
 _TABULATED = np.array([101325, 22632, 5474.8, 868.01, 110.90, 66.938, 3.9564])
+
+
+class ReferencePressure(NamedTuple):
+    """Atmospheric reference pressure and its signed height derivative.
+
+    Attributes
+    ----------
+    pressure : pint.Quantity
+        Pressure in Pa, with the shape and order of the supplied heights.
+    height_derivative : pint.Quantity
+        Change in pressure per metre upwards in the supplied height
+        system, in Pa/m, with the same shape as the pressure.
+    """
+
+    pressure: u.Quantity
+    height_derivative: u.Quantity
+
+
+def _pressure_height(height):
+    """Convert a scalar or vector of lengths to metres."""
+    if not isinstance(height, u.Quantity):
+        raise TypeError("Supply heights in the shared unit registry")
+    if np.ma.is_masked(height.magnitude):
+        raise ValueError("Supply unmasked heights")
+    values = np.asarray(height.magnitude)
+    if values.dtype.kind not in "iuf":
+        raise ValueError("Supply real numerical heights")
+    if values.ndim > 1 or not values.size:
+        raise ValueError("Supply a scalar height or a non-empty vector of heights")
+    # Root units retain radians and are independent of Pint's default system.
+    _, root_units = u.get_root_units(height.units)
+    if root_units != u.m:
+        raise ValueError("Supply heights in length units without angular factors")
+    # Promote small types for conversion but retain wider inputs through
+    # the domain check, even one representable step beyond a limit.
+    dtype = np.result_type(values.dtype, np.float64)
+    metres = u.Quantity(values.astype(dtype, copy=False), height.units).m_as(u.m)
+    if not np.isfinite(metres).all():
+        raise ValueError("Supply finite heights")
+    return np.asarray(metres)
+
+
+def reference_pressure(physical_height):
+    r"""Return the rounded single-layer reference pressure at physical height.
+
+    Parameters
+    ----------
+    physical_height : pint.Quantity
+        Physical height above sea level, positive upwards, in length units
+        from the shared registry. Supply a finite, unmasked real scalar or
+        non-empty vector in the closed interval [-2000, 11000] m.
+
+    Returns
+    -------
+    ReferencePressure
+        Pressure in Pa and its derivative with respect to physical height
+        in Pa/m, in input shape and order. Pressure decreases upwards.
+        At the endpoints the derivative is taken from within the layer.
+
+    Raises
+    ------
+    TypeError
+        If the height lacks units or uses a different registry.
+    ValueError
+        For incompatible units, invalid values or shapes, or any height
+        outside the interval after conversion to metres.
+
+    Notes
+    -----
+    The lapse rate and limits follow the lowest constant-gradient region
+    of ISO 2533:1975 [1]_. The standard uses geopotential altitude. This
+    prescription [2]_ uses the supplied physical height :math:`H` in metres
+    directly and fixes the rounded exponent :math:`n=5.2559`. With sea-level
+    temperature :math:`T_0=288.15` K and lapse magnitude :math:`a=0.0065` K/m,
+    the pressure and its derivative are
+
+    .. math::
+
+        p = 101325 (1-aH/T_0)^n, \qquad
+        \frac{dp}{dH} = -\frac{n a p}{T_0-aH}.
+
+    This static reference requires no observation or epoch. Use
+    ``ussa76_pressure`` for the layered model at geopotential height.
+
+    References
+    ----------
+    .. [1] ISO (1975). Standard Atmosphere, ISO 2533:1975, first edition,
+       Tables 1 and 4, section 2.7, equation (12).
+       https://www.iso.org/standard/7472.html
+    .. [2] gMeterPy 0.0.6, ``normal_pressure``, physical-height convention.
+       https://github.com/thegeodesy/gmeterpy/blob/660db8ccd570e621f09ebf0431791660ecf884ed/src/gmeterpy/models/atmosphere.py
+
+    Examples
+    --------
+    >>> from thegeodesy import u
+    >>> from thegeodesy.earth import reference_pressure
+    >>> result = reference_pressure(physical_height=1 * u.km)
+    >>> print(f"{result.pressure.m_as(u.Pa):.3f} Pa")
+    89874.522 Pa
+    >>> print(f"{result.height_derivative.m_as(u.Pa / u.m):.3f} Pa/m")
+    -10.902 Pa/m
+    """
+    height = _pressure_height(physical_height)
+    if np.any((height < -2000) | (height > 11000)):
+        raise ValueError("Physical height must be in [-2000, 11000] m")
+
+    lapse = 0.0065
+    temperature = 288.15
+    exponent = 5.2559
+    height = height.astype(float, copy=False)
+    pressure = 101325 * (1 - lapse * height / temperature) ** exponent
+    derivative = -exponent * lapse * pressure / (temperature - lapse * height)
+    return ReferencePressure(
+        u.Quantity(pressure, u.Pa), u.Quantity(derivative, u.Pa / u.m)
+    )
+
+
+def ussa76_pressure(geopotential_height):
+    r"""Return continuous pressure in the lower U.S. Standard Atmosphere, 1976.
+
+    Parameters
+    ----------
+    geopotential_height : pint.Quantity
+        Geopotential height above mean sea level, positive upwards, in
+        length units from the shared registry. Supply a finite, unmasked
+        real scalar or non-empty vector in the closed interval
+        [-5000, 84852] m. Convert geometric altitude before calling.
+
+    Returns
+    -------
+    ReferencePressure
+        Pressure in Pa and its derivative with respect to geopotential
+        height in Pa/m, in input shape and order. Pressure decreases upwards.
+        At the endpoints the derivative is taken from within the domain.
+
+    Raises
+    ------
+    TypeError
+        If the height lacks units or uses a different registry.
+    ValueError
+        For incompatible units, invalid values or shapes, or any height
+        outside the interval after conversion to metres.
+
+    Notes
+    -----
+    Geopotential height :math:`H` is the geopotential difference divided
+    by standard gravity :math:`g_0=9.80665` m/s². Hydrostatic equilibrium
+    gives :math:`dp/dH=-g_0\rho` for mass density :math:`\rho` [1]_, [2]_.
+    Pressure propagates from 101325 Pa at sea level without rounding at
+    layer boundaries. The lower layer includes each shared boundary at
+    11, 20, 32, 47, 51 and 71 km. Pressure and its derivative are continuous
+    there. The first layer extends down to -5 km.
+
+    Starting at 288.15 K at sea level, the molecular-scale temperature
+    gradients in successive layers are -6.5, 0, 1, 2.8, 0, -2.8 and -2 K/km.
+    This static model uses :math:`M_0=28.9644` kg/kmol and
+    :math:`R^*=8314.32` J/(kmol K), as in ``ussa76_density``. Its optional
+    tabulated pressures introduce jumps and are only available for density.
+
+    References
+    ----------
+    .. [1] NOAA, NASA and USAF (1976). U.S. Standard Atmosphere, 1976.
+       NOAA-S/T 76-1562, NASA-TM-X-74335. Part 1, lower atmosphere.
+       https://ntrs.nasa.gov/citations/19770009539
+    .. [2] Carmichael, R. L. (2020). The Hydrostatic Equations, equations
+       (7)-(15). Public Domain Aeronautical Software.
+       https://www.pdas.com/hydro.pdf
+
+    Examples
+    --------
+    >>> from thegeodesy import u
+    >>> from thegeodesy.earth import ussa76_pressure
+    >>> result = ussa76_pressure(geopotential_height=[0, 1, 11] * u.km)
+    >>> result.pressure.m_as(u.Pa).round(3).tolist()
+    [101325.0, 89874.571, 22632.064]
+    >>> result.height_derivative.m_as(u.Pa / u.m).round(3).tolist()
+    [-12.013, -10.901, -3.569]
+    """
+    height = _pressure_height(geopotential_height)
+    pressure, density = _ussa76(height, tabulated_pressure=False)
+    return ReferencePressure(
+        u.Quantity(pressure, u.Pa), u.Quantity(-_G0 * density, u.Pa / u.m)
+    )
 
 
 def ussa76_density(geopotential_height, *, tabulated_pressure=False):
@@ -98,9 +283,16 @@ def ussa76_density(geopotential_height, *, tabulated_pressure=False):
     if not isinstance(tabulated_pressure, bool):
         raise TypeError("Expected a boolean pressure option")
     height = _values(geopotential_height, u.m)
+    _, density = _ussa76(height, tabulated_pressure=tabulated_pressure)
+    return u.Quantity(density, u.kg / u.m**3)
+
+
+def _ussa76(height, *, tabulated_pressure):
+    """Evaluate pressure (Pa) and density (kg/m³) at geopotential heights (m)."""
     if np.any((height < -5000) | (height > 84852)):
         raise ValueError("Geopotential height must be in [-5000, 84852] m")
 
+    height = height.astype(float, copy=False)
     layer = np.searchsorted(_BASE[1:], height, side="left")
     distance = height - _BASE[layer]
     base_temperature = _TEMPERATURE[layer]
@@ -108,4 +300,4 @@ def ussa76_density(geopotential_height, *, tabulated_pressure=False):
     temperature = base_temperature + lapse * distance
     base_pressure = _TABULATED if tabulated_pressure else _PRESSURE
     pressure = base_pressure[layer] * _pressure_ratio(distance, base_temperature, lapse)
-    return u.Quantity(pressure * _M_OVER_R / temperature, u.kg / u.m**3)
+    return pressure, pressure * _M_OVER_R / temperature

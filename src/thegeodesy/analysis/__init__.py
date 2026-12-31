@@ -1,5 +1,6 @@
 """Numerical analysis of observations and their uncertainties."""
 
+from ._covariance_blocks import covariance_factors
 from ._diagnostics import FaultDiagnostics, diagnose_linear
 from ._huber import HuberAdjustment, adjust_huber, adjust_huber_observations
 from ._implicit import ConvergenceError, ImplicitAdjustment, adjust_implicit
@@ -32,6 +33,7 @@ __all__ = [
     "adjust_implicit_huber",
     "adjust_linear",
     "covariance_factor",
+    "covariance_factors",
     "cross_covariance",
     "diagnose_linear",
     "interpolate_measurements",

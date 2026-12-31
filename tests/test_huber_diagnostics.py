@@ -1,11 +1,18 @@
 """Known-scale fault tests and case deletion controls."""
 
+import pickle
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 from scipy.stats import norm
 
-from thegeodesy.analysis import RankError, adjust_huber, diagnose_linear
+from thegeodesy.analysis import (
+    FaultDiagnostics,
+    RankError,
+    adjust_huber,
+    diagnose_linear,
+)
 
 
 def test_shared_shift_and_invisible_datum():
@@ -111,3 +118,26 @@ def test_invalid_label_does_not_delete_integer_group(group):
     fit = adjust_huber([[1]] * 3, [0, 1, 2], [1] * 3)
     with pytest.raises(ValueError):
         fit.leave_group_out(group)
+
+
+def test_saved_reference_diagnostics_keep_the_original_fields():
+    fit = adjust_huber([[1]] * 4, [0, 0, 0, 8], [1] * 4, cutoff=1)
+    result = fit.diagnostics()
+    # The reference uses the original quadratic fit, including the outlier.
+    assert_allclose(result.leverage, 0.25, rtol=1e-14)
+    assert_allclose(result.redundancy, 0.75, rtol=1e-14)
+    assert_allclose(
+        result.residual_response[:, 3], [-0.25, -0.25, -0.25, 0.75], rtol=1e-14
+    )
+    assert result.flagged[3]
+
+    saved = pickle.loads(pickle.dumps(result))
+    np.testing.assert_array_equal(saved.residual_response, result.residual_response)
+    original = result.__getstate__()[:10]
+    restored = FaultDiagnostics.__new__(FaultDiagnostics)
+    restored.__setstate__(original)
+    for before, after in zip(original, restored.__getstate__()[:10], strict=True):
+        np.testing.assert_array_equal(before, after)
+    assert restored.residual_response is restored.redundancy is None
+    assert restored.visibility is restored.degrees_of_freedom is None
+    assert restored.covariance_kind == "known" and restored.test == "family"

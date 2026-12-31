@@ -46,7 +46,11 @@ def covariance_factor(covariance):
     Allow eight times n times float64 machine epsilon times the largest
     absolute entry for symmetry and eigensolver roundoff at zero. Reject
     negative variances and clamp only tolerated negative eigenvalues.
-    This is a dense eigensolve even when the output has many zeros.
+    An exactly constant covariance uses one common direction in the
+    last column. Other matrices use a dense eigensolve. When a symmetric
+    matrix has identical rows, factor the distinct observations after
+    validating the full matrix, then repeat their signed responses.
+    No tolerance is used to identify repeats.
     """
     _real(covariance)
     covariance = np.asarray(covariance, dtype=float)
@@ -57,6 +61,38 @@ def covariance_factor(covariance):
         or not np.isfinite(covariance).all()
     ):
         raise ValueError("Expected a finite nonempty square covariance")
+
+    # An eigensolve can turn an exact common source into spurious
+    # independent contrasts. Preserve the full response width.
+    variance = covariance[0, 0]
+    if variance > 0 and np.all(covariance == variance):
+        size = len(covariance)
+        rows = np.arange(size)
+        return sparse.csr_matrix(
+            (np.full(size, np.sqrt(variance)), (rows, np.full(size, size - 1))),
+            shape=covariance.shape,
+        )
+
+    _, values, vectors = _covariance_eigh(covariance)
+
+    # An exact repeat has zero difference variance. Even a small
+    # perturbation of its response can masquerade as new information.
+    if np.array_equal(covariance, covariance.T):
+        size = len(covariance)
+        _, first, group = np.unique(
+            covariance, axis=0, return_index=True, return_inverse=True
+        )
+        if len(first) < size:
+            distinct = covariance_factor(covariance[np.ix_(first, first)])
+            expanded = distinct[group.reshape(-1)]
+            padding = sparse.csr_matrix((size, size - len(first)))
+            return sparse.hstack((padding, expanded), format="csr")
+
+    return sparse.csr_matrix(vectors * np.sqrt(np.maximum(0, values)))
+
+
+def _covariance_eigh(covariance):
+    """Check a finite square matrix and return its symmetric part and eigenpairs."""
     size = len(covariance)
     scale = np.max(np.abs(covariance))
     tol = size * np.finfo(float).eps * scale * 8
@@ -66,10 +102,11 @@ def covariance_factor(covariance):
     ):
         raise ValueError("Expected a symmetric covariance with nonnegative variances")
 
-    values, vectors = np.linalg.eigh((covariance + covariance.T) / 2)
+    symmetric = (covariance + covariance.T) / 2
+    values, vectors = np.linalg.eigh(symmetric)
     if not np.isfinite(values).all() or values.min() < -tol:
         raise ValueError("Covariance must be positive semidefinite")
-    return sparse.csr_matrix(vectors * np.sqrt(np.maximum(0, values)))
+    return symmetric, values, vectors
 
 
 def response_matrix(value, rows, columns=None):
