@@ -373,3 +373,102 @@ class Harmonics:
         result[0][index], result[1][index] = self.cosine, self.sine
         with np.errstate(over="raise"):
             return result / _scale(self.degree, normalisation, csphase)
+
+
+def packed_basis_response(
+    cosine,
+    sine,
+    *,
+    normalisation="4pi",
+    csphase=False,
+    inverse=False,
+    standard_deviation=False,
+    exponents=None,
+):
+    """Apply a packed basis conversion to a response or standard deviation.
+
+    Parameters
+    ----------
+    cosine, sine : array_like or None
+        Matching packed triangular vectors. One vector may be None to
+        represent unavailable uncertainty. It remains None in the result.
+        Supply zero zonal sine entries. For a signed response, each vector
+        describes a perturbation due to the same source coordinate.
+    normalisation : {'4pi', 'schmidt', 'orthonormal', 'unnormalised'}, optional
+        Noncanonical convention, as in :meth:`Harmonics.from_packed`.
+    csphase : bool, optional
+        Reverse odd-order signs, except for standard deviations.
+    inverse : bool, optional
+        Convert from canonical to the specified convention when True;
+        otherwise convert to canonical.
+    standard_deviation : bool, optional
+        Use unsigned scaling for nonnegative marginal standard deviations.
+    exponents : pair of array_like, optional
+        Binary exponents for unnormalised input as in from_packed. For a
+        missing channel supply a matching zero exponent vector.
+
+    Returns
+    -------
+    cosine, sine : numpy.ndarray or None
+        Converted responses, in the same coefficient units. Missing inputs
+        remain None. No covariance matrix is formed.
+
+    Raises
+    ------
+    TypeError
+        For labelled, masked or non-real inputs, or non-boolean flags.
+    ValueError
+        For invalid packed vectors, basis names, exponents or negative
+        standard deviations.
+    FloatingPointError
+        If input conversion exceeds the binary64 range, a result overflows
+        or a nonzero response or standard deviation rounds to zero.
+
+    Notes
+    -----
+    For signed responses the linear map is diagonal in the packed Euclidean
+    inner product, so its transpose is this same operation, with the same
+    direction and phase. Apply to each shared source column separately
+    and preserve source identities and signs. Marginal
+    standard deviations alone do not determine correlated uncertainty.
+    Unnormalised scaling combines mantissas and exponents as for coefficients.
+
+    Examples
+    --------
+    >>> packed_basis_response([1, 0, 2], None, csphase=True)[0].tolist()
+    [1.0, 0.0, -2.0]
+    >>> packed_basis_response([1, 0, 2], None, csphase=True,
+    ...                       standard_deviation=True)[0].tolist()
+    [1.0, 0.0, 2.0]
+    """
+    if type(inverse) is not bool or type(standard_deviation) is not bool:
+        raise TypeError("Expected boolean conversion flags")
+    _phase(0, csphase)
+    if cosine is None and sine is None:
+        raise ValueError("Supply at least one packed vector")
+
+    with np.errstate(over="raise", under="raise"):
+        c = None if cosine is None else _real(cosine)
+        s = None if sine is None else _real(sine)
+    if standard_deviation and any(np.any(v < 0) for v in (c, s) if v is not None):
+        raise ValueError("Standard deviations must be nonnegative")
+
+    # Keep representable subnormals. A diagonal scale with no zero factors
+    # preserves the number of nonzero responses in each channel.
+    with np.errstate(under="ignore"):
+        converted = _convert_packed(
+            np.zeros_like(s) if c is None else c,
+            np.zeros_like(c) if s is None else s,
+            normalisation,
+            csphase and not standard_deviation,
+            inverse=inverse,
+            exponents=exponents,
+        )
+    for i, vector in enumerate((c, s)):
+        if vector is None:
+            if exponents is not None and np.any(exponents[i]):
+                raise ValueError("Missing channels require zero exponents")
+        elif np.count_nonzero(vector) != np.count_nonzero(converted[i]):
+            raise FloatingPointError("Nonzero basis response underflows")
+
+    return (None if c is None else converted[0], None if s is None else converted[1])
