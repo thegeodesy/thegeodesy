@@ -9,6 +9,7 @@ from thegeodesy.metrology import Quantity, magnitude_in, u
 from thegeodesy.referencing import Epoch
 
 from ._position import Ellipsoid, Position, _label, _measurement
+from ._spherical_cells import _area_fraction
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +183,18 @@ class GridCell:
         object.__setattr__(self, "ellipsoid", ellipsoid)
         object.__setattr__(self, "frame", _label(frame))
         object.__setattr__(self, "epoch", epoch)
+
+    @property
+    def spherical_area_fraction(self):
+        """Fraction of the full sphere between these angular boundaries.
+
+        Uses the same normalisation as SphericalCells.area_fractions.
+        A common height changes the radius but cancels in the ratio.
+        Raises ValueError for an ellipsoid with non-zero flattening.
+        """
+        if self.ellipsoid.flattening != 0:
+            raise ValueError("A spherical area fraction requires a sphere")
+        return float(_area_fraction(*self.latitudes, *self.longitudes))
 
 
 def geodetic_cells(latitudes, longitudes, height, *, ellipsoid, frame, epoch):

@@ -205,3 +205,105 @@ def test_unsigned_magnitudes_are_checked_before_conversion(invalid):
 
     with pytest.raises(ValueError, match="integral magnitude"):
         restore_record(record)
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_separate_scaled_records_keep_the_original_sparse_basis(tmp_path, reverse):
+    known = Source("standard", True)
+    zero = Source("common zero", False)
+    pressure = Quantity.from_responses(
+        u.Quantity(np.array([960, 980], dtype=np.float32), u.mbar),
+        {known: [[0, -2, 0, 0], [0, -2, 0, 0]], zero: [[1], [1]]},
+    )
+    readings = [pressure[0].to(u.bar), pressure[1].to(u.Pa)]
+    paths = [tmp_path / "first", tmp_path / "second"]
+    for path, reading in zip(paths, readings, strict=True):
+        save_record(path, reading)
+
+    registry = SourceRegistry()
+    for path in reversed(paths) if reverse else paths:
+        replay = load_record(path, sources=registry)
+        copy = path.with_suffix(".copy")
+        save_record(copy, replay)
+        assert copy.read_bytes() == path.read_bytes()
+
+    a, b = [load_record(p.with_suffix(".copy"), sources=registry) for p in paths]
+    assert a.nominal.units == u.bar and b.nominal.units == u.Pa
+    for reading in (a, b):
+        assert reading.original_unit == u.mbar
+        original = reading.to(u.mbar)
+        assert original.nominal.magnitude.dtype == np.float32
+        assert tuple(original.responses) == (known, zero)
+        assert_array_equal(original.responses[known].toarray(), [[0, -2, 0, 0]])
+        assert original.uncertainty.missing == ("common zero",)
+
+    # Second minus first, in millibars. The shared unresolved zero and
+    # the known response both cancel. The mean retains both terms.
+    assert (b - a).uncertainty.std.magnitude == 0
+    a, b = a.to(u.mbar), b.to(u.mbar)
+    assert a.covariance(b, known_only=True).magnitude == 4
+    assert (b - a).nominal == 20 * u.mbar
+    assert (b - a).uncertainty.std.magnitude == 0
+    mean = (a + b) / 2
+    assert mean.uncertainty.missing == ("common zero",)
+    assert mean.uncertainty.known_std == 2 * u.mbar
+
+
+def test_late_scaled_source_conflict_does_not_commit(tmp_path):
+    first = Source("standard", True)
+    pending = Source("next", True)
+    registry = SourceRegistry()
+
+    def reading(source, width):
+        q = Quantity.from_responses(2 * u.bar, {source: [[-1] + [0] * (width - 1)]})
+        return q.to(u.mbar)
+
+    restore_record(scientific_record(reading(first, 1)), sources=registry)
+    path = tmp_path / "conflict"
+    save_record(path, [reading(pending, 2), reading(first, 3)])
+
+    with pytest.raises(ValueError, match="Conflicting"):
+        load_record(path, sources=registry)
+    restore_record(scientific_record(reading(pending, 1)), sources=registry)
+    with pytest.raises(ValueError, match="Conflicting"):
+        restore_record(scientific_record(reading(first, 3)), sources=registry)
+
+
+def test_legacy_files_are_byte_stable(tmp_path):
+    from hashlib import sha256
+    from uuid import UUID
+
+    # Complete UTF-8 files, including the embedded checksum and final newline,
+    # saved by the original version 1 writer with a fixed source identity.
+    s = Source("zero", True, UUID(int=1))
+    converted = Quantity.from_responses(2.5 * u.mm, {s: [[0, -0.5, 0]]}).to(u.cm)
+    for value, digest in (
+        (
+            Quantity.exact(12 * u.mm),
+            "e19d20d6daa31e85182e4a6483a3102634a3647cbe2cb35daf6ef4e572ec555a",
+        ),
+        (
+            Quantity.exact(8 * u.m**0.5 / u.s),
+            "ff4c3a031c22d41251e0965e08325deab2b22e16021a8a9e16ecb792808a226a",
+        ),
+        (
+            Quantity.exact(u.Quantity(3.0, u.degC * u.count)),
+            "b52af67c63c692e54429d01b088f19073e43110665fcac7fd99e32da633f7144",
+        ),
+        (
+            Quantity.exact(u.Quantity(3.0, u.degC * u.percent)),
+            "271206c3fbd96ff607dcf3ff7e446a97e8ade35693ec06fdb97bd01df600dffa",
+        ),
+        (
+            Quantity.from_responses(
+                u.Quantity(3.0, u.degC * u.m / u.cm), {s: [[0, -0.5, 0]]}
+            ),
+            "f7254f5c4eabbf0a38bef31f327c91fa30c80c6741512ca9b5a39c96a6095cc8",
+        ),
+        (converted, "67e6f0d48bf174a72ff083ace073afdf22aee010f3bfa9196ad5c53c9bde0bbe"),
+    ):
+        path = tmp_path / digest
+        save_record(path, value)
+        assert sha256(path.read_bytes()).hexdigest() == digest
+        save_record(path, load_record(path), overwrite=True)
+        assert sha256(path.read_bytes()).hexdigest() == digest

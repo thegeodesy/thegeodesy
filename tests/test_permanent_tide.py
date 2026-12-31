@@ -160,3 +160,29 @@ def test_zero_surface_potential_excludes_radial_deformation():
     assert tide_corrections(k2=0.3, **common).gravity.magnitude == pytest.approx(
         expected, abs=1e-21
     )
+
+
+def test_dated_cartesian_gradient():
+    from thegeodesy.earth.permanent import permanent_tide_amplitude
+
+    points = {}
+    expected = []
+    days = []
+    b = A * (1 - 1 / 298.257223563)
+    for day, primary in [(2451545, -2.9166), (2488070, -2.9175)]:
+        for x, z in [(A, 0), (0, -b)]:
+            days.append(day)
+            position = Position([x, 0, z] * u.m, E, "F", Epoch(day, scale="tt"))
+            points[str(len(points))] = Site("A", position)
+            expected.append(np.array([-2 * x, 0, 4 * z]) * primary / (3 * 6378136.3**2))
+    amplitude = permanent_tide_amplitude(
+        Epoch(days, scale="tt"), normalisation="4pi", reference_radius=A * u.m
+    )
+    field = permanent_tide(FieldSites(points), amplitude=amplitude)
+    gradient = np.column_stack(
+        [
+            component.values.nominal.m_as(u.m / u.s**2)
+            for component in field.gradient.components
+        ]
+    )
+    np.testing.assert_allclose(gradient, expected, rtol=0, atol=2e-21)

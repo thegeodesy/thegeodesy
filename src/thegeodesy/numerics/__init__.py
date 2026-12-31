@@ -3,6 +3,7 @@
 Geocentric latitudes are in radians and planar offsets are in metres.
 """
 
+from ._cell_integrals import CellIntegral, integrate_cells
 from ._coefficients import Harmonics, harmonic_index, harmonic_size
 from ._integrals import legendre_moments, legendre_product_integrals
 from ._legendre import LegendreTerms, associated_legendre, legendre
@@ -21,6 +22,7 @@ from ._transforms import (
 
 __all__ = [
     "AngularField",
+    "CellIntegral",
     "Harmonics",
     "LegendreTerms",
     "Quadrature",
@@ -32,6 +34,7 @@ __all__ = [
     "grid_synthesis",
     "harmonic_index",
     "harmonic_size",
+    "integrate_cells",
     "legendre",
     "legendre_moments",
     "legendre_product_integrals",

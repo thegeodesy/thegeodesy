@@ -10,6 +10,7 @@ from ._huber import _loss, _noise, _partition, _settings
 from ._implicit import ConvergenceError, _evaluate
 from ._linear import _EPS, _array, _column_norms, adjust_linear
 from ._sensitivity import _check_smooth, _score_root
+from ._shared import _DEFAULT, labelled_inputs
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -163,8 +164,10 @@ def adjust_implicit_huber(
     covariance,
     *,
     groups=None,
-    cutoff=1.345,
+    cutoff=_DEFAULT,
     shared=None,
+    sources=None,
+    units=None,
     max_iterations=200,
     rtol=1e-10,
     atol=1e-10,
@@ -179,20 +182,34 @@ def adjust_implicit_huber(
         conditions f(x, l) and Jacobians A and B as in ``adjust_implicit``.
         Require twice continuously differentiable conditions, full column
         rank of A and positive definite B C Bᵀ at each iteration.
-    initial, observations : array_like
-        Starting parameters of shape (p,) near the desired solution and
-        original observed values y of shape (n,). Centre large levels.
+    initial : array_like
+        Starting parameters of shape (p,) near the desired solution.
+    observations : array_like or sequence of ObservationVector
+        Original values y of shape (n,). Centre large levels. With
+        ``sources``, supply active blocks with globally unique IDs.
+        Model arguments and covariance rows follow block order then
+        vector order, in each vector's displayed unit.
     covariance : array_like
         Total covariance C of shape (n, n) in product units or independent
         variances of shape (n,) in squared units. Exact arguments have
         zero variance. Include each measurement only once.
-    groups : sequence of str or int, optional
+    groups : sequence of str or int or mapping, optional
         One label per observation, including fixed arguments. Repeated
-        labels share one weight. Default to one group per row.
+        labels share one weight. Default to one group per numerical row.
+        For blocks supply a mapping covering every observation ID exactly.
     cutoff : float, array_like or mapping, default 1.345
         Positive dimensionless threshold, scalar or in group order of
         first appearance. A mapping must cover the distinct group labels
-        exactly. Select thresholds for vector groups explicitly.
+        exactly. Default 1.345. For labelled
+        blocks choose a threshold explicitly for multi-row groups.
+    sources : sequence of Source, optional
+        Select known shared bases in column order instead of ``shared``.
+        Use an empty sequence for no shared effects. Match by key with
+        consistent name, status and basis width. Missing blocks contribute
+        zero rows. Supply total covariance including these effects once.
+    units : mapping, optional
+        For blocks, check displayed Pint units by observation ID. Convert
+        values and covariance together before calling the solver.
     shared : array_like of shape (n, k), optional
         Signed responses F to Gaussian unit sources already in C. Require
         C - FFᵀ positive semidefinite and block diagonal by group.
@@ -266,6 +283,25 @@ def adjust_implicit_huber(
     >>> fit = adjust_implicit_huber(level, [0], [2, 2, 2, 8], [1]*4, cutoff=1)
     >>> fit.parameters.round(5).tolist()
     [2.33333]
+
+    A signed error affects a gravity reading and a height. The condition
+    uses a fixed gradient of one microgal per metre.
+
+    >>> from thegeodesy import u
+    >>> from thegeodesy.data import ObservationVector
+    >>> from thegeodesy.metrology import Quantity, Source
+    >>> zero = Source("zero", True)
+    >>> g = Quantity.from_responses([5] * u.uGal, {zero: [[1]]})
+    >>> h = Quantity.from_responses([2] * u.m, {zero: [[-1]]})
+    >>> blocks = [ObservationVector(["g"], g), ObservationVector(["h"], h)]
+    >>> def difference(x, y):
+    ...     return x - y[0] + y[1], [[1]], [[-1, 1]]
+    >>> fit = adjust_implicit_huber(
+    ...     difference, [3], blocks, [[2, -1], [-1, 2]],
+    ...     groups={"h": 2, "g": 1}, sources=[zero],
+    ... )
+    >>> fit.parameters.tolist()
+    [3.0]
     """
     _settings(max_iterations, rtol)
     if (
@@ -276,12 +312,22 @@ def adjust_implicit_huber(
     ):
         raise ValueError("Expected a finite positive atol")
     x = _array(initial, "initial parameters", (1,)).copy()
-    y = _array(observations, "observations", (1,))
+    if sources is None:
+        if units is not None:
+            raise ValueError("Supply units only with labelled blocks")
+        y = _array(observations, "observations", (1,))
+        partition = _partition(groups, len(y), 1.345 if cutoff is _DEFAULT else cutoff)
+    else:
+        if shared is not None:
+            raise ValueError("Choose either sources or shared")
+        y, partition, shared = labelled_inputs(
+            observations, groups, cutoff, sources, units
+        )
     c = _array(covariance, "covariance", (1, 2))
     n = len(y)
     if c.shape not in ((n,), (n, n)):
         raise ValueError("Observation covariance has the wrong shape")
-    labels, index, limits = _partition(groups, n, cutoff)
+    labels, index, limits = partition
     factor, mode = _group_modes(c, shared, index)
     z = np.zeros(factor.shape[1])
     k = len(mode)

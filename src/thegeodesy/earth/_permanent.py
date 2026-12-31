@@ -12,6 +12,7 @@ from thegeodesy.gravity import GRS80
 from thegeodesy.gravity._normal import _ACCEL, _POT, _latitude, _values
 from thegeodesy.gravity._simple import _coordinates, _potential
 from thegeodesy.metrology import Quantity
+from thegeodesy.referencing import Epoch
 
 
 def _scalar(value, unit):
@@ -27,13 +28,73 @@ def _factor(x):
     return float(x)
 
 
-def _scale(amplitude):
-    # A'' times fully normalised P20, equivalent to A' times P2.
-    a = -1.9444 if amplitude is None else np.sqrt(5) * _scalar(amplitude, _POT)
-    return a / (2 * GRS80.a.m_as(u.m) ** 2)
+def _basis(normalisation, reference_radius):
+    radius = _scalar(reference_radius, u.m)
+    if radius <= 0:
+        raise ValueError("Supply a positive reference radius")
+    if not isinstance(normalisation, str) or normalisation not in ("4pi", "schmidt"):
+        raise ValueError("Expected 4pi or schmidt normalisation")
+    return (np.sqrt(5) if normalisation == "4pi" else 1.0), radius
 
 
-def permanent_tide(sites, *, amplitude=None):
+def permanent_tide_amplitude(epochs, *, normalisation, reference_radius):
+    """Evaluate the dated degree-two zonal potential coefficient.
+
+    Parameters
+    ----------
+    epochs : Epoch
+        Scalar or non-empty vector of two-part Julian dates in TT.
+    normalisation : {'4pi', 'schmidt'}
+        Multiply fully normalised √5 P2 or ordinary P2, respectively.
+    reference_radius : pint.Quantity
+        Positive scalar length at which to express the coefficient.
+
+    Returns
+    -------
+    pint.Quantity
+        Signed coefficient in m²/s² with the epoch shape.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For invalid epochs, basis, units or radius.
+
+    Notes
+    -----
+    Use the secular approximation A = -2.9166 - 0.0009 T at 6378136.3 m,
+    with T in Julian centuries of TT from J2000.0. The coefficient of
+    P2 is 2A/3 there. See Mäkinen (2021), Journal of Geodesy 95, 106
+    for the permanent potential conventions. This trend is distinct
+    from the static default of `permanent_tide`.
+
+    Examples
+    --------
+    >>> from thegeodesy.referencing import Epoch
+    >>> a = permanent_tide_amplitude(Epoch(2451545, [0, 36525], scale="tt"),
+    ...     normalisation="schmidt", reference_radius=6378136.3*u.m)
+    >>> a.magnitude.round(4).tolist()
+    [-1.9444, -1.945]
+    """
+    if not isinstance(epochs, Epoch):
+        raise TypeError("Supply an Epoch")
+    if epochs.scale != "tt" or epochs.jd1.ndim > 1 or not epochs.jd1.size:
+        raise ValueError("Supply a scalar or non-empty vector of TT epochs")
+    factor, radius = _basis(normalisation, reference_radius)
+    centuries = ((epochs.jd1 - 2451545) + epochs.jd2) / 36525
+    primary = -2.9166 - 0.0009 * centuries
+    return 2 * primary * (radius / 6378136.3) ** 2 / (3 * factor) * _POT
+
+
+def _scale(amplitude, normalisation, reference_radius):
+    factor, radius = _basis(normalisation, reference_radius)
+    if amplitude is None:
+        return np.asarray(-1.9444 / (2 * GRS80.a.m_as(u.m) ** 2))
+    return factor * _values(amplitude, _POT) / (2 * radius**2)
+
+
+def permanent_tide(
+    sites, *, amplitude=None, normalisation="4pi", reference_radius=GRS80.a
+):
     r"""Evaluate the direct, permanent tide-generating potential on Earth.
 
     Parameters
@@ -41,14 +102,17 @@ def permanent_tide(sites, *, amplitude=None):
     sites : FieldSites
         Dated Earth-fixed sites with the z axis along the rotation axis.
     amplitude : pint.Quantity, optional
-        Signed scalar A'' multiplying fully normalised P20 at the GRS80
-        equatorial radius a. Default -1.9444/√5 m²/s².
+        Signed scalar or one coefficient per site in m²/s². Omission
+        selects the fixed field -1.9444 P2 at the GRS80 equator.
+    normalisation, reference_radius : str, pint.Quantity, optional
+        Basis of explicit amplitudes as in `permanent_tide_amplitude`.
+        Defaults to fully normalised at the GRS80 equatorial radius.
 
     Returns
     -------
     ScalarDerivatives
         Potential in m²/s², Cartesian acceleration in m/s² and Hessian in
-        s⁻². The model is static and includes signed position responses.
+        s⁻². The spatial derivative holds amplitude fixed and includes signed position responses.
         Elastic deformation is excluded.
 
     Raises
@@ -64,7 +128,10 @@ def permanent_tide(sites, *, amplitude=None):
     Journal of Geodesy 95, 106.
     """
     x, y, z = _coordinates(sites, "Earth")
-    c = _scale(amplitude) / u.s**2
+    scale = _scale(amplitude, normalisation, reference_radius)
+    if scale.ndim and scale.shape != (len(sites.ids),):
+        raise ValueError("Supply one amplitude per site")
+    c = scale / u.s**2
     v = (2 * z * z - x * x - y * y) * c
     a = (-2 * x * c, -2 * y * c, 4 * z * c)
     d = Quantity.exact(np.full(len(sites.ids), -2.0) * c)
@@ -112,6 +179,77 @@ def tide_c20(*, gm, reference_radius, amplitude, k20=0.30190):
     return float(k * _scalar(amplitude, _POT) * r / mass * (r / GRS80.a.m_as(u.m)) ** 2)
 
 
+def _surface(
+    latitude, radius, normal_latitude, amplitude, normalisation, reference_radius
+):
+    phi = _latitude(latitude)
+    normal = phi if normal_latitude is None else _latitude(normal_latitude)
+    r = _values(radius, u.m)
+    scale = _scale(amplitude, normalisation, reference_radius)
+    if (
+        np.any(r <= 0)
+        or any(not x.size for x in (phi, normal, r, scale))
+        or len({x.shape for x in (phi, normal, r, scale) if x.ndim}) > 1
+    ):
+        raise ValueError(
+            "Supply paired coordinates, positive radius and matching amplitudes"
+        )
+    phi, normal, r, scale = np.broadcast_arrays(phi, normal, r, scale)
+    s = np.sin(phi)
+    cos = np.where(abs(phi) == np.pi / 2, 0.0, np.cos(phi))
+    v = scale * r**2 * (3 * s * s - 1)
+    dphi = 6 * scale * r**2 * s * cos
+    return v, dphi, r, normal - phi
+
+
+def permanent_tide_projection(
+    latitude,
+    radius,
+    *,
+    normal_latitude=None,
+    amplitude=None,
+    normalisation="4pi",
+    reference_radius=GRS80.a,
+):
+    """Project direct permanent attraction onto the inward normal.
+
+    Parameters
+    ----------
+    latitude, radius : pint.Quantity
+        Geocentric latitude within ±90° and positive geocentric distance.
+        Pair equal shapes or supply scalars. Longitude is immaterial.
+    normal_latitude : pint.Quantity, optional
+        Geodetic latitude within ±90°. Omit for the radial projection.
+    amplitude : pint.Quantity, optional
+        Scalar or paired signed coefficient in m²/s². Omit for the static
+        field of `permanent_tide`.
+    normalisation, reference_radius : str, pint.Quantity, optional
+        Basis of explicit amplitudes as in `permanent_tide_amplitude`.
+        Defaults to '4pi' at the GRS80 equatorial radius.
+
+    Returns
+    -------
+    pint.Quantity
+        Inward acceleration in m/s². Subtract once to convert mean to
+        zero tide. No induced potential or displacement is included.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For incompatible units, shapes, basis or invalid coordinates.
+
+    Examples
+    --------
+    >>> g = permanent_tide_projection(0*u.deg, 6378137*u.m)
+    >>> round(float(g.magnitude * 6378137), 4)
+    -1.9444
+    """
+    v, dphi, r, angle = _surface(
+        latitude, radius, normal_latitude, amplitude, normalisation, reference_radius
+    )
+    return -(2 * v * np.cos(angle) + dphi * np.sin(angle)) / r * _ACCEL
+
+
 class TideCorrections(NamedTuple):
     """Additive target minus source corrections at the physical surface.
 
@@ -144,6 +282,8 @@ def tide_corrections(
     amplitude=None,
     normal_latitude=None,
     gravimetric_factor=None,
+    normalisation="4pi",
+    reference_radius=GRS80.a,
 ):
     r"""Compute nominal surface changes between permanent tide conventions.
 
@@ -160,7 +300,9 @@ def tide_corrections(
         Real degree-two radial, potential and horizontal response factors.
         For example, choose h2=0.6078, k2=0.30190 and l2=0.0847 explicitly.
     amplitude : pint.Quantity, optional
-        Signed fully normalised amplitude as in `permanent_tide`.
+        Signed scalar or paired coefficient as in `permanent_tide`.
+    normalisation, reference_radius : str, pint.Quantity, optional
+        Basis of explicit amplitudes, default '4pi' at the GRS80 equator.
     normal_latitude : pint.Quantity, optional
         Geodetic latitude for projecting the gravity change along the
         inward ellipsoid normal. Omit for inward radial gravity.
@@ -220,26 +362,14 @@ def tide_corrections(
     delta = (
         1 + h2 - 1.5 * k2 if gravimetric_factor is None else _factor(gravimetric_factor)
     )
-    phi = _latitude(latitude)
-    normal = phi if normal_latitude is None else _latitude(normal_latitude)
-    r = _values(radius, u.m)
     g = _scalar(gravity, _ACCEL)
-    if (
-        g <= 0
-        or np.any(r <= 0)
-        or any(not x.size for x in (phi, normal, r))
-        or len({x.shape for x in (phi, normal, r) if x.ndim}) > 1
-    ):
-        raise ValueError("Supply paired coordinates, positive radius and gravity")
-    phi, normal, r = np.broadcast_arrays(phi, normal, r)
-    scale = _scale(amplitude)
-    s = np.sin(phi)
-    cos = np.where(abs(phi) == np.pi / 2, 0.0, np.cos(phi))
-    v = scale * r**2 * (3 * s * s - 1)
-    dphi = 6 * scale * r**2 * s * cos
+    if g <= 0:
+        raise ValueError("Supply positive gravity")
+    v, dphi, r, angle = _surface(
+        latitude, radius, normal_latitude, amplitude, normalisation, reference_radius
+    )
     # The gravimetric factor describes the radial response. The
     # horizontal attraction follows the surface potential instead.
-    angle = normal - phi
     inward = -(direct + (delta - 1) * elastic) * 2 * v / r * np.cos(angle)
     inward -= (direct + k2 * elastic) * dphi / r * np.sin(angle)
     geoid = (direct + k2 * elastic) * v / g

@@ -8,7 +8,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 from scipy.integrate import quad
 
 from thegeodesy import u
-from thegeodesy.earth import ussa76_density
+from thegeodesy.earth import ussa76_density, ussa76_pressure
 
 _DENSITY = u.kg / u.m**3
 
@@ -43,12 +43,22 @@ def test_geopotential_table():
     assert np.all(abs(density.magnitude - expected) <= 0.5 * 10**places)
 
 
-def _hydrostatic_density(height, start=0, pressure=101325):
+def _hydrostatic_state(height, start=0, pressure=101325):
     # Integrate d log(p) / dH = -g0 M0 / (R* T_M) by numerical quadrature.
     # Interpolate the temperature profile between knots instead of using
     # the layer pressure formulae. The final knot follows Table 4's -2 K/km.
-    knots = [0, 11000, 20000, 32000, 47000, 51000, 71000, 84852]
-    temperatures = [288.15, 216.65, 216.65, 228.65, 270.65, 270.65, 214.65, 186.946]
+    knots = [-5000, 0, 11000, 20000, 32000, 47000, 51000, 71000, 84852]
+    temperatures = [
+        320.65,
+        288.15,
+        216.65,
+        216.65,
+        228.65,
+        270.65,
+        270.65,
+        214.65,
+        186.946,
+    ]
     gas_constant = 8314.32 / 28.9644
 
     def temperature(h):
@@ -61,7 +71,12 @@ def _hydrostatic_density(height, start=0, pressure=101325):
         points=[h for h in knots if start < h < height],
     )
     assert error < 2e-13
-    return pressure * math.exp(-integral) / (gas_constant * temperature(height))
+    pressure *= math.exp(-integral)
+    return pressure, pressure / (gas_constant * temperature(height))
+
+
+def _hydrostatic_density(height, start=0, pressure=101325):
+    return _hydrostatic_state(height, start, pressure)[1]
 
 
 @pytest.mark.parametrize(
@@ -88,7 +103,13 @@ def test_boundary_layers(base, previous, pressure_below, pressure_above):
         _hydrostatic_density(heights[2], base, pressure_above),
     ]
     assert_allclose(tabulated.magnitude, expected, rtol=3e-14)
-    continuous = [_hydrostatic_density(h) for h in heights]
+    pressure, continuous = np.array([_hydrostatic_state(h) for h in heights]).T
+    result = ussa76_pressure(heights * u.m)
+    assert_allclose(result.pressure.magnitude, pressure, rtol=3e-14)
+    assert_allclose(
+        result.height_derivative.magnitude, -9.80665 * continuous, rtol=3e-14
+    )
+    assert np.all(np.diff(result.pressure.magnitude) < 0)
     assert_allclose(smooth.magnitude, continuous, rtol=3e-14)
     assert np.all(np.diff(smooth.magnitude) < 0)
 
@@ -136,3 +157,35 @@ def test_invalid_inputs():
         ussa76_density(u.Quantity(np.array([True]), u.m))
     with pytest.raises(TypeError):
         ussa76_density(0 * u.m, tabulated_pressure="no")
+
+
+def test_ussa76_pressure_at_layer_bases():
+    # Carmichael, PressureValues 1.2 (1996), ratios to sea level printed
+    # to 13 decimal places. The final row uses 71 + 13.852 km.
+    # https://www.pdas.com/atmospressure.html
+    heights = [11, 20, 32, 47, 51, 71, 84.852] * u.km
+    ratios = [
+        0.2233611050922,
+        0.0540329501078,
+        0.0085666783593,
+        0.0010945601338,
+        0.0006606353133,
+        0.0000390468337,
+        0.0000036850095,
+    ]
+
+    pressure = ussa76_pressure(heights).pressure
+
+    assert_allclose(pressure.magnitude / 101325, ratios, atol=5e-14, rtol=0)
+
+
+def test_ussa76_pressure_and_derivative():
+    # Include the endpoints, both isothermal layers and a repeated height.
+    heights = [84852, 15000, -5000, 25000, 50000, 40000, 60000, 80000, 15000]
+    pressure, density = np.array([_hydrostatic_state(h) for h in heights]).T
+
+    result = ussa76_pressure(heights * u.m)
+
+    # As at the layer boundaries, allow for quadrature and round-off.
+    assert_allclose(result.pressure.magnitude, pressure, rtol=3e-14)
+    assert_allclose(result.height_derivative.magnitude, -9.80665 * density, rtol=3e-14)

@@ -1,6 +1,7 @@
 """Dense least squares in the caller's numerical units."""
 
 from dataclasses import dataclass, field, fields
+from fractions import Fraction
 
 import numpy as np
 from scipy.linalg import solve_triangular
@@ -244,11 +245,15 @@ def _inputs(design, observations, covariance, rcond):
         raise ValueError(
             "Design, observations and covariance must share row order and size"
         )
+    return a, y, c, _rank_tolerance(a, rcond)
+
+
+def _rank_tolerance(a, rcond):
     if rcond is None:
         rcond = _EPS * max(a.shape)
     elif not isinstance(rcond, (float, int, np.floating)) or not 0 < rcond < 1:
         raise ValueError("Expected 0 < rcond < 1")
-    return a, y, c, rcond
+    return rcond
 
 
 def _cholesky(c):
@@ -281,11 +286,16 @@ def _whiten(lower, values, *, transpose=False):
     return solve_triangular(lower, values, lower=True, trans="T" if transpose else "N")
 
 
-def _decompose(design, scales, rcond):
+def _scaled_svd(design, scales, rcond, *, full=False):
     if not np.all(np.isfinite(scales)) or np.any(scales <= 0):
         raise ValueError("Expected finite positive column scales")
-    left, singular, right = np.linalg.svd(design / scales, full_matrices=False)
+    left, singular, right = np.linalg.svd(design / scales, full_matrices=full)
     rank = int(np.count_nonzero(singular > rcond * max(1.0, singular[0])))
+    return left, singular, right, rank
+
+
+def _decompose(design, scales, rcond):
+    left, singular, right, rank = _scaled_svd(design, scales, rcond)
     if rank < design.shape[1]:
         raise RankError(rank, design.shape[1])
     return left, singular, right
@@ -298,6 +308,51 @@ def _column_norms(white):
         norms = np.hypot.reduce(white, axis=0)
     norms[norms == 0] = 1
     return norms
+
+
+def _refined_residuals(a, y, parameters, gain):
+    """Preserve small closures before removing fitted roundoff."""
+    return _refined_response(a, y, parameters, gain)[0]
+
+
+def _refined_response(a, y, parameters, gain):
+    """Return residuals and the exact sum of the applied parameter terms."""
+    total = [Fraction(0) for _ in parameters]
+    # Retain y - A(x + dx + ...) exactly. Rounding even one intermediate
+    # remainder can change a closure that no later projection can restore.
+    rows = [[(j, Fraction(float(row[j]))) for j in np.flatnonzero(row)] for row in a]
+    sensitivities = [
+        [(i, Fraction(float(row[i]))) for i in np.flatnonzero(row)] for row in gain
+    ]
+    remainder = [Fraction(float(value)) for value in y]
+    correction = [Fraction(float(value)) for value in parameters]
+    # A well-conditioned projection removes about 50 bits per step.
+    # Bound the work even if the supplied gain barely contracts.
+    final = False
+    for _ in range(128):
+        for j, term in enumerate(correction):
+            total[j] += term
+        for i, row in enumerate(rows):
+            for j, coefficient in row:
+                remainder[i] -= coefficient * correction[j]
+        residuals = np.array([float(value) for value in remainder])
+        if final or not residuals.any():
+            break
+
+        # Each parameter correction is a sum of products G[j,i] r[i].
+        # Changing the unit of row i scales the factors inversely. Test
+        # for cancellation in each sum at its own scale, so an unrelated
+        # large residual cannot halt refinement. Retain the full products
+        # to avoid underflow when row units span many orders of magnitude.
+        final = True
+        correction = []
+        for row in sensitivities:
+            terms = [weight * remainder[i] for i, weight in row]
+            step = sum(terms)
+            correction.append(step)
+            if abs(step) * 2**52 > sum(map(abs, terms)):
+                final = False
+    return residuals, total
 
 
 def adjust_linear(
@@ -321,7 +376,9 @@ def adjust_linear(
         throughout, converting physical quantities before calling.
     observations : array_like of shape (n,)
         Measured values y in row order. Subtract any known offsets first.
-        Centre large common levels to preserve small residuals.
+        Centre large common levels to preserve input precision. The ordinary
+        solver retains exact row products and differences throughout
+        residual refinement with the fitted gain.
     covariance : array_like of shape (n, n) or (n,), optional
         Observation covariance C in product units, or
         independent variances in squared units. The vector form avoids
@@ -459,7 +516,7 @@ def adjust_linear(
     gain = _whiten(lower, inverse.T, transpose=True).T
     with np.errstate(over="raise", invalid="raise"):
         parameters = gain @ y
-        residuals = y - a @ parameters
+        residuals = _refined_residuals(a, y, parameters, gain)
     scaled = _whiten(lower, residuals)
     weighted = _whiten(lower, scaled, transpose=True)
     with np.errstate(over="raise", invalid="raise"):

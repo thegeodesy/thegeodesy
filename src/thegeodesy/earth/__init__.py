@@ -1,6 +1,11 @@
 """Earth models and physical responses."""
 
-from ._atmosphere import ussa76_density
+from ._atmosphere import (
+    ReferencePressure,
+    reference_pressure,
+    ussa76_density,
+    ussa76_pressure,
+)
 from ._loading import (
     SurfaceLoadResponse,
     inverse_surface_load_coefficients,
@@ -11,16 +16,19 @@ from ._permanent import TideCorrections, permanent_tide, tide_c20, tide_correcti
 from ._tides import TideResponse, love_shida, tide_response
 
 __all__ = [
+    "ReferencePressure",
     "SurfaceLoadResponse",
     "TideCorrections",
     "TideResponse",
     "inverse_surface_load_coefficients",
     "love_shida",
     "permanent_tide",
+    "reference_pressure",
     "surface_load_coefficients",
     "surface_load_response",
     "tide_c20",
     "tide_corrections",
     "tide_response",
     "ussa76_density",
+    "ussa76_pressure",
 ]

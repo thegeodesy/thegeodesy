@@ -57,3 +57,25 @@ def test_sparse_path_does_not_require_dense_observation_covariance():
     effects = propagate_responses(1, (first, {"a": sparse.eye(size, format="csr")}))
     assert effects["a"].shape == (1, size)
     assert effects["a"].nnz == 1
+
+
+def test_single_matrix_retains_csr_eigenbasis_and_small_positive_modes():
+    # Increasing eigenvalue order differs from variable order. The
+    # smaller positive eigenvalue is below the negative roundoff limit.
+    tiny = 2.0**-64
+    factor = covariance_factor([[4, 0], [0, tiny]])
+
+    assert isinstance(factor, sparse.csr_matrix)
+    np.testing.assert_array_equal(abs(factor.toarray()), [[0, 2], [2.0**-32, 0]])
+
+
+def test_single_matrix_roundoff_stays_in_input_units():
+    # Scale 4 gives a bound of 64 eps for this 2 by 2 matrix.
+    eps = np.finfo(float).eps
+    factor = covariance_factor([[4, 2], [2, 1 - 32 * eps]])
+    assert factor.shape == (2, 2)
+    np.testing.assert_array_equal(factor.toarray()[:, 0], 0)
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        covariance_factor([[4, 2], [2, 1 - 128 * eps]])
+    with pytest.raises(ValueError, match="nonnegative"):
+        covariance_factor([[4, 0], [0, -eps]])
