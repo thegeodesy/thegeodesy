@@ -154,13 +154,57 @@ def _endpoint_zonal(n, distance, sign):
     return np.sqrt(2 * n + 1) * total * (sign if n % 2 else 1)
 
 
+def _scaled_sum(a, ae, b, be):
+    """Add two scaled terms, normalising products before exponent alignment."""
+    a, shift = np.frexp(a)
+    ae = ae + shift
+    b, shift = np.frexp(b)
+    be = be + shift
+    common = np.where(a == 0, be, np.where(b == 0, ae, np.maximum(ae, be)))
+    with np.errstate(under="ignore"):
+        return np.ldexp(np.ldexp(a, ae - common) + np.ldexp(b, be - common), common)
+
+
+def _scaled_north(n, p, exponent):
+    left, right = np.zeros_like(p), np.zeros_like(p)
+    le, re = np.zeros_like(exponent), np.zeros_like(exponent)
+    if n:
+        m = np.arange(n, dtype=np.int64)
+        factor = 0.5 * np.sqrt((n - m) * (n + m + 1))
+        factor[0] *= np.sqrt(2)
+        left[..., :-1] = factor * p[..., 1:]
+        le[..., :-1] = exponent[..., 1:]
+        right[..., 1:] = -factor * p[..., :-1]
+        re[..., 1:] = exponent[..., :-1]
+    return _scaled_sum(left, le, right, re)
+
+
+def _scaled_east(n, previous, exponent):
+    shape = (*previous.shape[:-1], n + 1)
+    left, right = np.zeros(shape), np.zeros(shape)
+    le, re = np.zeros(shape, dtype=np.int64), np.zeros(shape, dtype=np.int64)
+    if n:
+        m = np.arange(1, n + 1)
+        factor = 0.5 * np.sqrt((2 * n + 1) / (2 * n - 1))
+        lower = factor * np.sqrt((n + m) * (n + m - 1))
+        lower[0] *= np.sqrt(2)
+        left[..., 1:] = lower * previous
+        le[..., 1:] = exponent
+        k = n - m[:-2]
+        right[..., 1:-2] = factor * np.sqrt(k * (k - 1)) * previous[..., 2:]
+        re[..., 1:-2] = exponent[..., 2:]
+    return _scaled_sum(left, le, right, re)
+
+
 def _extended_rows(degree, latitude, *, gradient):
     """Experimental streamed rows with a binary exponent per site and order.
 
     Keep the public degree guard and fixed-scale lower-degree path intact.
     Each order carries two mantissas sharing an exponent. Near an axis
     the second state is a first difference, elsewhere the previous value.
-    Conversion to binary64 only affects the returned rows.
+    Derivative terms align adjacent-order exponents before summation;
+    conversion to binary64 only affects the returned rows. No division
+    by cosine is needed at the axis.
     """
     degree = _degree(degree)
     phi = _latitudes(latitude)
@@ -179,6 +223,7 @@ def _extended_rows(degree, latitude, *, gradient):
     le = np.ones(last.shape, dtype=np.int64)
     state = np.zeros_like(last)
     previous = np.empty((*phi.shape, 0))
+    previous_exponent = np.empty(previous.shape, dtype=np.int64)
     current = np.ones_like(last)
     with np.errstate(under="ignore"):
         for n in range(degree + 1):
@@ -218,10 +263,16 @@ def _extended_rows(degree, latitude, *, gradient):
                     work[..., 0] = np.where(
                         near, np.ldexp(p, -exponent[..., 0]), work[..., 0]
                     )
+                previous, previous_exponent = last, le
                 last, le = work, exponent
-                previous, current = current, np.ldexp(work, exponent)
+                current = np.ldexp(work, exponent)
             if gradient:
-                yield n, current, _north(n, current), _east(n, previous)
+                yield (
+                    n,
+                    current,
+                    _scaled_north(n, last, le),
+                    _scaled_east(n, previous, previous_exponent),
+                )
             else:
                 yield n, current, None, None
 

@@ -71,8 +71,72 @@ def _scale(n, normalisation, csphase):
     return factor * phase if csphase else factor
 
 
-def _convert_packed(cosine, sine, normalisation, csphase, *, inverse):
-    c, s = _real(cosine), _real(sine)
+def _unnormalised(normalisation):
+    if not isinstance(normalisation, str):
+        raise TypeError("Expected a harmonic normalisation name")
+    return normalisation == "unnormalised"
+
+
+def _binary_exponent(values, shape):
+    _check_input(values)
+    data = np.asarray(values)
+    if data.shape != shape:
+        raise ValueError("Exponents must match the packed coefficients")
+    if data.dtype.kind not in "iu":
+        raise TypeError("Expected integer binary exponents")
+    # Leave headroom for the coefficient and scale exponents in int64.
+    bounds = np.iinfo(np.int32)
+    if int(data.min()) < bounds.min or int(data.max()) > bounds.max:
+        raise ValueError("Binary exponents must fit signed 32-bit integers")
+    return data
+
+
+def _unnormalised_scale(n):
+    """Binary mantissas and exponents of the 4pi basis scale N_nm."""
+    mantissa = np.empty(n + 1)
+    exponent = np.empty(n + 1, dtype=np.int64)
+    mantissa[0], exponent[0] = np.frexp(np.sqrt(2 * n + 1))
+    if n:
+        m = np.arange(1, n + 1, dtype=np.float64)
+        ratios = 1 / np.sqrt((n - m + 1) * (n + m))
+        ratios[0] *= np.sqrt(2)
+        rm, re = np.frexp(ratios)
+        # Products of <=256 mantissas in [1/2,1) are normal. Carry
+        # the normalised product and exponent into the next strip.
+        for first in range(0, n, 256):
+            part = slice(first, min(first + 256, n))
+            out = slice(first + 1, part.stop + 1)
+            mm, ee = np.frexp(mantissa[first] * np.cumprod(rm[part]))
+            mantissa[out] = mm
+            exponent[out] = exponent[first] + np.cumsum(re[part], dtype=np.int64) + ee
+    return mantissa, exponent
+
+
+def _unnormalised_row(values, scale, exponent, phase, *, inverse, degree, powers=None):
+    # Basis is P_nm times N_nm; canonical coefficients equal raw / N_nm.
+    m, e = np.frexp(values)
+    if powers is not None:
+        e = e + powers.astype(np.int64, copy=False)
+    try:
+        with np.errstate(over="raise", under="ignore", invalid="raise"):
+            if inverse:
+                result = np.ldexp(m * scale * phase, e + exponent)
+            else:
+                result = np.ldexp(m / scale * phase, e - exponent)
+    except FloatingPointError as exc:
+        raise FloatingPointError(
+            f"Coefficient conversion overflows at degree {degree}"
+        ) from exc
+    if np.any((values != 0) & (result == 0)):
+        raise FloatingPointError(f"Nonzero coefficient underflows at degree {degree}")
+    return result
+
+
+def _convert_packed(cosine, sine, normalisation, csphase, *, inverse, exponents=None):
+    raw = _unnormalised(normalisation)
+    # Reject loss of wider inputs before exponent-aware conversion.
+    with np.errstate(over="raise", under="raise") if raw else np.errstate():
+        c, s = _real(cosine), _real(sine)
     if c.ndim != 1 or c.shape != s.shape or not c.size:
         raise ValueError("Expected two matching non-empty vectors")
     degree = (isqrt(8 * c.size + 1) - 3) // 2
@@ -81,18 +145,36 @@ def _convert_packed(cosine, sine, normalisation, csphase, *, inverse):
     n = np.arange(degree + 1)
     if s[n * (n + 1) // 2].any():
         raise ValueError("Order-zero sine coefficients must vanish")
-    factors, phase = (
-        _normalisation_scale(degree, normalisation),
-        _phase(degree, csphase),
-    )
+    phase = _phase(degree, csphase)
+    factors = None if raw else _normalisation_scale(degree, normalisation)
+    powers = (None, None)
+    if exponents is not None:
+        if not raw or inverse:
+            raise ValueError("Binary exponents require unnormalised input")
+        if not isinstance(exponents, (tuple, list)) or len(exponents) != 2:
+            raise ValueError("Supply cosine and sine exponent vectors")
+        powers = tuple(_binary_exponent(v, c.shape) for v in exponents)
     result = np.empty_like(c), np.empty_like(s)
     start = 0
     with np.errstate(over="raise"):
-        for n, f in enumerate(factors):
+        for n in range(degree + 1):
             stop = start + n + 1
-            scale = f * phase[: n + 1]
-            for vector, out in zip((c, s), result, strict=True):
-                if inverse:
+            if factors is None:
+                scale, exponent = _unnormalised_scale(n)
+            else:
+                scale = factors[n] * phase[: n + 1]
+            for vector, out, power in zip((c, s), result, powers, strict=True):
+                if factors is None:
+                    out[start:stop] = _unnormalised_row(
+                        vector[start:stop],
+                        scale,
+                        exponent,
+                        phase[: n + 1],
+                        inverse=inverse,
+                        degree=n,
+                        powers=None if power is None else power[start:stop],
+                    )
+                elif inverse:
                     np.divide(vector[start:stop], scale, out=out[start:stop])
                 else:
                     np.multiply(vector[start:stop], scale, out=out[start:stop])
@@ -152,7 +234,9 @@ class Harmonics:
         return (isqrt(8 * len(self.cosine) + 1) - 3) // 2
 
     @classmethod
-    def from_packed(cls, cosine, sine, *, normalisation="4pi", csphase=False):
+    def from_packed(
+        cls, cosine, sine, *, normalisation="4pi", csphase=False, exponents=None
+    ):
         """Convert packed cosine and sine vectors to the canonical basis.
 
         Parameters
@@ -160,10 +244,16 @@ class Harmonics:
         cosine, sine : array_like
             Matching triangular vectors in degree-major order, including
             zero order sine entries. Nonzero zonal sine is invalid.
-        normalisation : {'4pi', 'schmidt', 'orthonormal'}, optional
+        normalisation : {'4pi', 'schmidt', 'orthonormal', 'unnormalised'}, optional
             Input basis, as for :meth:`from_arrays`.
         csphase : bool, optional
             Remove the input phase when True.
+        exponents : pair of array_like, optional
+            For unnormalised input only. Supply matching packed integer
+            vectors for cosine and sine, each in the signed 32-bit range.
+            A mantissa x and exponent e denote x times 2**e. By default
+            all exponents are zero. Supply binary64 mantissas and separate
+            exponents when raw coefficients would underflow.
 
         Returns
         -------
@@ -172,13 +262,25 @@ class Harmonics:
             square tables. The constructor copies the two converted
             packed vectors into read-only storage.
 
+        Raises
+        ------
+        FloatingPointError
+            If unnormalised conversion overflows or a nonzero coefficient
+            rounds to zero.
+
         Examples
         --------
         >>> Harmonics.from_packed([1,0,2], [0,0,-4], csphase=True).cosine.tolist()
         [1.0, 0.0, -2.0]
+        >>> model = Harmonics.from_packed([0.5], [0], normalisation="unnormalised",
+        ...                              exponents=([1], [0]))
+        >>> model.cosine.tolist()
+        [1.0]
         """
         return cls(
-            *_convert_packed(cosine, sine, normalisation, csphase, inverse=False)
+            *_convert_packed(
+                cosine, sine, normalisation, csphase, inverse=False, exponents=exponents
+            )
         )
 
     def packed(self, *, normalisation="4pi", csphase=False):
@@ -186,10 +288,13 @@ class Harmonics:
 
         Parameters
         ----------
-        normalisation : {'4pi', 'schmidt', 'orthonormal'}, optional
+        normalisation : {'4pi', 'schmidt', 'orthonormal', 'unnormalised'}, optional
             Output basis. Schmidt and orthonormal output coefficients
             multiply the canonical values by sqrt(2n+1) and sqrt(4 pi),
-            respectively.
+            respectively. Unnormalised output multiplies by the 4pi
+            basis scale N_nm, combining binary mantissas and exponents
+            before rounding. Nonzero values rounding to zero or overflowing
+            raise FloatingPointError.
         csphase : bool, optional
             If True, reverse the sign of each odd order.
 
@@ -219,9 +324,12 @@ class Harmonics:
         values : array_like
             Cosine then sine tables of shape (2, L+1, L+1) with zeros
             above each diagonal and in the order-zero sine column.
-        normalisation : {'4pi', 'schmidt', 'orthonormal'}, optional
+        normalisation : {'4pi', 'schmidt', 'orthonormal', 'unnormalised'}, optional
             Input basis. Schmidt semi-normalised and orthonormal coefficients
             are divided by sqrt(2n+1) and sqrt(4 pi), respectively.
+            Unnormalised input divides by N_nm = sqrt((2-delta_m0)
+            (2n+1) (n-m)!/(n+m)!), without forming its reciprocal.
+            Unrepresentable nonzero outputs raise FloatingPointError.
         csphase : bool, optional
             If True, remove the input phase by reversing every odd order.
 
@@ -230,7 +338,9 @@ class Harmonics:
         Harmonics
             The same series in the fully normalised, phase-free basis.
         """
-        a = _real(values)
+        raw = _unnormalised(normalisation)
+        with np.errstate(over="raise", under="raise") if raw else np.errstate():
+            a = _real(values)
         if a.ndim != 3 or a.shape[0] != 2 or a.shape[1] != a.shape[2] or not a.shape[1]:
             raise ValueError("Expected two non-empty square tables")
         if a[1, :, 0].any():
@@ -238,8 +348,12 @@ class Harmonics:
         if np.any(np.triu(a, 1)):
             raise ValueError("Non-zero coefficients above the diagonal")
         n = a.shape[1] - 1
-        c, s = a * _scale(n, normalisation, csphase)
         index = np.tril_indices(n + 1)
+        if raw:
+            return cls.from_packed(
+                a[0][index], a[1][index], normalisation=normalisation, csphase=csphase
+            )
+        c, s = a * _scale(n, normalisation, csphase)
         return cls(c[index], s[index])
 
     def arrays(self, *, normalisation="4pi", csphase=False) -> np.ndarray:
@@ -251,6 +365,11 @@ class Harmonics:
         size = self.degree + 1
         result = np.zeros((2, size, size))
         index = np.tril_indices(size)
+        if _unnormalised(normalisation):
+            result[0][index], result[1][index] = self.packed(
+                normalisation=normalisation, csphase=csphase
+            )
+            return result
         result[0][index], result[1][index] = self.cosine, self.sine
         with np.errstate(over="raise"):
             return result / _scale(self.degree, normalisation, csphase)
