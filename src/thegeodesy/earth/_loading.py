@@ -3,11 +3,14 @@
 from typing import NamedTuple
 
 import numpy as np
+from scipy import sparse
 
 from thegeodesy import u
 from thegeodesy.gravity._harmonics import _constant
+from thegeodesy.metrology import Quantity, propagate
+from thegeodesy.metrology._quantity import _check_sources
 
-from ._tides import _response_factors
+from ._tides import _labelled, _response_factors
 
 
 def _load_constant(name, value, unit):
@@ -175,6 +178,7 @@ def _spectral_load(
     degree_zero,
     degree_one,
     inverse,
+    observed_degrees=None,
 ):
     from thegeodesy.numerics import Harmonics
 
@@ -208,7 +212,7 @@ def _spectral_load(
             excluded = (n == 0 and degree_zero == "exclude") or (
                 n == 1 and degree_one == "exclude"
             )
-            if excluded:
+            if excluded or (observed_degrees is not None and not observed_degrees[n]):
                 if np.any(field.cosine[start:end]) or np.any(field.sine[start:end]):
                     raise ValueError("Excluded degree must have zero coefficients")
                 c[start:end] = s[start:end] = 0.0
@@ -378,4 +382,191 @@ def inverse_surface_load_coefficients(
         degree_zero=degree_zero,
         degree_one=degree_one,
         inverse=True,
+    )
+
+
+class LoadCoefficientResponses(NamedTuple):
+    """Packed coefficient measurements and the retained observed-degree mask."""
+
+    cosine: Quantity
+    sine: Quantity
+    observed_degrees: np.ndarray
+
+
+def _measurement(value, unit):
+    if isinstance(value, u.Quantity):
+        value = Quantity.exact(value)
+    if not isinstance(value, Quantity):
+        raise TypeError("Supply coefficient measurements with units")
+    if u.Quantity(1, value.nominal.units).to_base_units().units != unit:
+        raise ValueError(f"Supply coefficients in {unit} without angular factors")
+    return value.to(unit)
+
+
+def surface_load_coefficient_responses(
+    cosine,
+    sine,
+    *,
+    radius,
+    mean_density,
+    density,
+    k_prime,
+    frame,
+    normalisation,
+    degree_zero,
+    degree_one,
+    observed_degrees,
+    inverse=False,
+):
+    r"""Propagate signed first-order matched-sphere load coefficient responses.
+
+    Parameters
+    ----------
+    cosine, sine : Quantity or pint.Quantity
+        Packed degree-major coefficients, in length units for forward
+        conversion or dimensionless for inverse conversion. Zonal sine
+        entries, including their responses, must vanish.
+    radius, mean_density, density : Quantity or pint.Quantity
+        Positive scalar measurements in length and density units.
+    k_prime : Quantity, pint.Quantity or array_like
+        Dimensionless potential load Love numbers, one per degree.
+    frame, normalisation, degree_zero, degree_one
+        Conventions and low-degree policies as in surface_load_coefficients.
+    observed_degrees : array_like of bool
+        One flag per represented degree. False means unobserved, not a
+        measured zero. Unobserved or excluded coefficients must have
+        zero placeholders and no coefficient responses. The returned
+        mask excludes these degrees.
+    inverse : bool, optional
+        Recover load heights instead of dimensionless potential coefficients.
+
+    Returns
+    -------
+    LoadCoefficientResponses
+        Packed cosine and sine measurements with shared source identities.
+        Forward results are dimensionless and inverse results are in metres.
+        The read-only mask distinguishes missing degrees from measured zeros.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For inconsistent units, source definitions, packed shapes or
+        conventions, invalid placeholders, missing response factors or
+        a singular inverse on an observed degree.
+
+    Notes
+    -----
+    For F=3 rho (1+k)/(a mean_density (2n+1)), forward y=F x,
+    inverse y=x/F. Differentiate each expression with respect to x,
+    the corresponding k, the shared radius and both densities.
+    A zero forward response may still have nonzero k sensitivity;
+    a zero included inverse response is undefined even at x=0.
+    No covariance is inferred for unobserved degrees. Linearisation
+    does not validate large uncertainties near singularity.
+
+    Examples
+    --------
+    >>> r = surface_load_coefficient_responses([2]*u.m, [0]*u.m,
+    ...     radius=2*u.m, mean_density=3*u.kg/u.m**3, density=1*u.kg/u.m**3,
+    ...     k_prime=[0], frame="test", normalisation="4pi",
+    ...     degree_zero="include", degree_one="exclude", observed_degrees=[True])
+    >>> r.cosine.nominal.magnitude.tolist()
+    [1.0]
+    """
+    from thegeodesy.numerics import Harmonics
+
+    if type(inverse) is not bool:
+        raise TypeError("Specify a boolean inverse flag")
+    in_unit, out_unit = (u.dimensionless, u.m) if inverse else (u.m, u.dimensionless)
+    c, s = _measurement(cosine, in_unit), _measurement(sine, in_unit)
+    _check_sources((c, s))
+    field = Harmonics(c.nominal.magnitude, s.nominal.magnitude)
+    if _labelled(observed_degrees):
+        raise TypeError("Supply plain observed-degree flags without units")
+    flags = np.asarray(observed_degrees)
+    if (
+        np.ma.is_masked(observed_degrees)
+        or flags.dtype.kind != "b"
+        or flags.shape != (field.degree + 1,)
+    ):
+        raise ValueError("Supply one observed-degree boolean per degree")
+    flags = flags.copy()
+    if degree_zero == "exclude":
+        flags[0] = False
+    if field.degree and degree_one == "exclude":
+        flags[1] = False
+    if isinstance(k_prime, Quantity):
+        _response_factors(k_prime.nominal)
+        k = k_prime.to(u.dimensionless)
+    else:
+        k = Quantity.exact(_response_factors(k_prime) * u.dimensionless)
+    density_unit = u.kg / u.m**3
+    quantities = []
+    for name, value, unit in (
+        ("radius", radius, u.m),
+        ("mean_density", mean_density, density_unit),
+        ("density", density, density_unit),
+    ):
+        q = value if isinstance(value, Quantity) else Quantity.exact(value)
+        _load_constant(name, q.nominal, unit)
+        quantities.append(q.to(unit))
+    a, mean, rho = quantities
+    result = _spectral_load(
+        field,
+        radius=a.nominal,
+        mean_density=mean.nominal,
+        density=rho.nominal,
+        k_prime=k.nominal,
+        frame=frame,
+        normalisation=normalisation,
+        degree_zero=degree_zero,
+        degree_one=degree_one,
+        inverse=inverse,
+        observed_degrees=flags,
+    )
+    degree = np.repeat(np.arange(field.degree + 1), np.arange(1, field.degree + 2))
+    active = flags[degree]
+    zonal = np.arange(field.degree + 1)
+    zonal = zonal * (zonal + 1) // 2
+    # Validate unknown placeholders and zonal sine source rows.
+    blocked_sine = ~active
+    blocked_sine[zonal] = True
+    for q, blocked in ((c, ~active), (s, blocked_sine)):
+        if any(matrix[blocked].count_nonzero() for matrix in q.responses.values()):
+            raise ValueError(
+                "Unobserved, excluded or zonal sine coefficients must have no responses"
+            )
+    # Match the nominal scaling order, avoiding a product of radius and density.
+    scale = 3 * (rho.nominal.magnitude / mean.nominal.magnitude) / a.nominal.magnitude
+    base = scale / (2 * degree + 1)
+    love = k.nominal.magnitude[degree]
+    f = scale * (1 + love) / (2 * degree + 1)
+    factor = np.zeros_like(f)
+    if inverse:
+        factor[active] = 1 / f[active]
+    else:
+        factor[active] = f[active]
+    direction = -1 if inverse else 1
+
+    def channel(q, nominal):
+        dk = np.zeros_like(f)
+        if inverse:
+            dk[active] = -nominal[active] / (1 + love[active])
+        else:
+            dk[active] = q.nominal.magnitude[active] * base[active]
+        jac = sparse.csr_matrix(
+            (dk, (np.arange(degree.size), degree)), shape=(degree.size, k.nominal.size)
+        )
+        return propagate(
+            nominal * out_unit,
+            (q, sparse.diags(factor, format="csr")),
+            (k, jac),
+            (a, (-direction * nominal / a.nominal.magnitude)[:, None]),
+            (mean, (-direction * nominal / mean.nominal.magnitude)[:, None]),
+            (rho, (direction * nominal / rho.nominal.magnitude)[:, None]),
+        )
+
+    flags.flags.writeable = False
+    return LoadCoefficientResponses(
+        channel(c, result.cosine), channel(s, result.sine), flags
     )
