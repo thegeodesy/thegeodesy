@@ -58,3 +58,43 @@ def test_packed_shapes_and_bound(monkeypatch):
         obj.packed(normalisation="unknown")
     with pytest.raises(TypeError):
         obj.packed(csphase=1)
+
+
+@pytest.mark.parametrize("basis", ["orthonormal", "schmidt"])
+@pytest.mark.parametrize("channel", [0, 1])
+def test_nonzero_scaling_at_binary64_boundary(basis, channel):
+    # At degree two both 1/sqrt(5) and 1/sqrt(4 pi) lie between 1/4
+    # and 1/2. Two steps round to one, but a single step rounds to zero.
+    step = np.finfo(float).smallest_subnormal
+    packed = np.zeros((2, 6))
+    square = np.zeros((2, 3, 3))
+    options = dict(normalisation=basis, csphase=True)
+    packed[channel, 4] = square[channel, 2, 1] = 2 * step
+
+    with np.errstate(under="raise"):
+        for field in (
+            Harmonics.from_packed(*packed, **options),
+            Harmonics.from_arrays(square, **options),
+        ):
+            assert (field.cosine, field.sine)[channel][4] == -step
+
+    packed[channel, 4] = square[channel, 2, 1] = -step
+    with np.errstate(under="ignore"):
+        with pytest.raises(FloatingPointError, match="underflows"):
+            Harmonics.from_packed(*packed, **options)
+        with pytest.raises(FloatingPointError, match="underflows"):
+            Harmonics.from_arrays(square, **options)
+
+
+def test_narrowing_coefficient_inputs():
+    step = np.finfo(float).smallest_subnormal
+    assert Harmonics([step], [0]).cosine[0] == step
+    if np.finfo(np.longdouble).maxexp > 1024:
+        tiny = np.array([np.longdouble("1e-400")])
+        zero = np.zeros_like(tiny)
+        with pytest.raises(FloatingPointError):
+            Harmonics(tiny, zero)
+        with pytest.raises(FloatingPointError):
+            Harmonics.from_packed(tiny, zero)
+        with pytest.raises(FloatingPointError):
+            Harmonics.from_arrays(np.stack((tiny, zero)).reshape(2, 1, 1))
