@@ -2,6 +2,7 @@
 
 from ._attraction import slab_attraction, spherical_cap_attraction
 from ._comparison import GravityComparison
+from ._deflections import FiniteDeflection, finite_deflection
 from ._functionals import DisturbingFunctionals, disturbing_functionals
 from ._harmonics import (
     HarmonicField,
@@ -42,6 +43,7 @@ __all__ = [
     "PZ90",
     "WGS84",
     "DisturbingFunctionals",
+    "FiniteDeflection",
     "GravityComparison",
     "GravityObservables",
     "HarmonicEvaluation",
@@ -60,6 +62,7 @@ __all__ = [
     "degree_two_tide",
     "disturbing_functionals",
     "evaluate_harmonics",
+    "finite_deflection",
     "harmonic_field",
     "harmonic_observables",
     "harmonic_tensor",

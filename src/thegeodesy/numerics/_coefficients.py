@@ -48,19 +48,56 @@ def _real(values):
     return data
 
 
-def _scale(n, normalisation, csphase):
-    if not isinstance(csphase, bool):
-        raise TypeError("csphase must be a bool")
-    factor = np.ones((n + 1, 1))
+def _normalisation_scale(n, normalisation):
+    factor = np.ones(n + 1)
     if normalisation == "schmidt":
-        factor /= np.sqrt(2 * np.arange(n + 1)[:, None] + 1)
+        factor /= np.sqrt(2 * np.arange(n + 1) + 1)
     elif normalisation == "orthonormal":
         factor /= np.sqrt(4 * np.pi)
     elif normalisation != "4pi":
         raise ValueError("Unknown harmonic normalisation")
-    if csphase:
-        factor = factor * np.where(np.arange(n + 1) % 2, -1, 1)
     return factor
+
+
+def _phase(n, csphase):
+    if not isinstance(csphase, bool):
+        raise TypeError("csphase must be a bool")
+    return np.where(np.arange(n + 1) % 2, -1.0, 1.0) if csphase else np.ones(n + 1)
+
+
+def _scale(n, normalisation, csphase):
+    phase = _phase(n, csphase)
+    factor = _normalisation_scale(n, normalisation)[:, None]
+    return factor * phase if csphase else factor
+
+
+def _convert_packed(cosine, sine, normalisation, csphase, *, inverse):
+    c, s = _real(cosine), _real(sine)
+    if c.ndim != 1 or c.shape != s.shape or not c.size:
+        raise ValueError("Expected two matching non-empty vectors")
+    degree = (isqrt(8 * c.size + 1) - 3) // 2
+    if harmonic_size(degree) != c.size:
+        raise ValueError("Incomplete triangular layout")
+    n = np.arange(degree + 1)
+    if s[n * (n + 1) // 2].any():
+        raise ValueError("Order-zero sine coefficients must vanish")
+    factors, phase = (
+        _normalisation_scale(degree, normalisation),
+        _phase(degree, csphase),
+    )
+    result = np.empty_like(c), np.empty_like(s)
+    start = 0
+    with np.errstate(over="raise"):
+        for n, f in enumerate(factors):
+            stop = start + n + 1
+            scale = f * phase[: n + 1]
+            for vector, out in zip((c, s), result, strict=True):
+                if inverse:
+                    np.divide(vector[start:stop], scale, out=out[start:stop])
+                else:
+                    np.multiply(vector[start:stop], scale, out=out[start:stop])
+            start = stop
+    return result
 
 
 @dataclass(frozen=True, eq=False)
@@ -113,6 +150,65 @@ class Harmonics:
     def degree(self) -> int:
         """Highest represented degree, including any trailing zeros."""
         return (isqrt(8 * len(self.cosine) + 1) - 3) // 2
+
+    @classmethod
+    def from_packed(cls, cosine, sine, *, normalisation="4pi", csphase=False):
+        """Convert packed cosine and sine vectors to the canonical basis.
+
+        Parameters
+        ----------
+        cosine, sine : array_like
+            Matching triangular vectors in degree-major order, including
+            zero order sine entries. Nonzero zonal sine is invalid.
+        normalisation : {'4pi', 'schmidt', 'orthonormal'}, optional
+            Input basis, as for :meth:`from_arrays`.
+        csphase : bool, optional
+            Remove the input phase when True.
+
+        Returns
+        -------
+        Harmonics
+            Canonical coefficients. Conversion uses degree rows without
+            square tables. The constructor copies the two converted
+            packed vectors into read-only storage.
+
+        Examples
+        --------
+        >>> Harmonics.from_packed([1,0,2], [0,0,-4], csphase=True).cosine.tolist()
+        [1.0, 0.0, -2.0]
+        """
+        return cls(
+            *_convert_packed(cosine, sine, normalisation, csphase, inverse=False)
+        )
+
+    def packed(self, *, normalisation="4pi", csphase=False):
+        """Return copies of the two packed vectors in the requested basis.
+
+        Parameters
+        ----------
+        normalisation : {'4pi', 'schmidt', 'orthonormal'}, optional
+            Output basis. Schmidt and orthonormal output coefficients
+            multiply the canonical values by sqrt(2n+1) and sqrt(4 pi),
+            respectively.
+        csphase : bool, optional
+            If True, reverse the sign of each odd order.
+
+        Returns
+        -------
+        cosine, sine : numpy.ndarray
+            Two independent vectors in degree-major order, each with
+            (L+1)(L+2)/2 entries through degree L. Conversion uses no
+            square tables and leaves the object unchanged.
+
+        Examples
+        --------
+        >>> model = Harmonics([1, 0, 2], [0, 0, -4])
+        >>> model.packed(csphase=True)[1].tolist()
+        [0.0, 0.0, 4.0]
+        """
+        return _convert_packed(
+            self.cosine, self.sine, normalisation, csphase, inverse=True
+        )
 
     @classmethod
     def from_arrays(cls, values, *, normalisation="4pi", csphase=False):

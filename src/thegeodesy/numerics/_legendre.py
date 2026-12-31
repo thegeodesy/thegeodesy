@@ -140,6 +140,92 @@ def _rows(degree, latitude, *, gradient):
             yield n, current, None, None
 
 
+def _endpoint_zonal(n, distance, sign):
+    """Fourth-order endpoint polynomial with a bounded omitted tail."""
+    # The j-th Taylor term about x=1 has ratio
+    # -(n-j+1)(n+j) distance/(2 j²). Its absolute ratio is bounded
+    # by t/j² with t=n(n+1)distance/2. At t<=1e-3 the omitted
+    # j=5 tail is <= t^5/(5!)²/(1-t/36), below 7e-20.
+    term = np.ones_like(distance)
+    total = term.copy()
+    for j in range(1, min(n, 4) + 1):
+        term = term * (-(n - j + 1) * (n + j) / (2 * j * j)) * distance
+        total += term
+    return np.sqrt(2 * n + 1) * total * (sign if n % 2 else 1)
+
+
+def _extended_rows(degree, latitude, *, gradient):
+    """Experimental streamed rows with a binary exponent per site and order.
+
+    Keep the public degree guard and fixed-scale lower-degree path intact.
+    Each order carries two mantissas sharing an exponent. Near an axis
+    the second state is a first difference, elsewhere the previous value.
+    Conversion to binary64 only affects the returned rows.
+    """
+    degree = _degree(degree)
+    phi = _latitudes(latitude)
+    sine = np.sin(phi)[..., None]
+    cosine = np.where(abs(phi) == np.pi / 2, 0.0, np.cos(phi))
+    # For small colatitude the usual zonal recurrence has two nearly
+    # coincident roots. Avoid subtracting nearly equal large values by
+    # carrying the deviation from the exact endpoint ratio. Outside
+    # this region 1 - |sin(phi)| exceeds 1/128, which limits the loss
+    # of precision in forming this difference to about seven bits.
+    polar = cosine[..., None] <= 0.125
+    cm, ce = np.frexp(cosine)
+    distance = cosine**2 / (1 + abs(sine[..., 0]))
+    sign = np.sign(sine)
+    last = np.full((*phi.shape, 1), 0.5)
+    le = np.ones(last.shape, dtype=np.int64)
+    state = np.zeros_like(last)
+    previous = np.empty((*phi.shape, 0))
+    current = np.ones_like(last)
+    with np.errstate(under="ignore"):
+        for n in range(degree + 1):
+            if n:
+                m = np.arange(n, dtype=np.int64)
+                a = np.sqrt((4 * n * n - 1) / ((n - m) * (n + m)))
+                b = np.sqrt(
+                    ((n - 1) ** 2 - m**2) * (2 * n + 1) / ((n * n - m**2) * (2 * n - 3))
+                )
+                diag = np.sqrt(3 if n == 1 else (2 * n + 1) / (2 * n))
+                work = np.empty((*phi.shape, n + 1))
+                exponent = np.empty(work.shape, dtype=np.int64)
+                # Sectorial seed: multiply mantissas before adding exponents.
+                work[..., n], adj = np.frexp(diag * cm * last[..., -1])
+                exponent[..., n] = ce + le[..., -1] + adj
+                # For s = sign(sin(phi)), let R_n be the limiting ratio
+                # |P_nm/P_(n-1,m)| as |sin(phi)| tends to 1. Substituting
+                # D_n = P_nm - s R_n P_(n-1,m) in the recurrence gives
+                # D_n = s (b_n/R_(n-1) D_(n-1) - a_n distance P_(n-1,m)).
+                # The coefficient of D_(n-1) vanishes at n = m + 1.
+                ratio = np.sqrt((2 * n + 1) * (n + m) / ((2 * n - 1) * (n - m)))
+                carried = ratio * ((n - m - 1) / (n + m))
+                delta = sign * (carried * state - (a * last) * distance[..., None])
+                value = np.where(
+                    polar, sign * ratio * last + delta, (a * last) * sine - b * state
+                )
+                other = np.where(polar, delta, last)
+                _, adj = np.frexp(np.maximum(abs(value), abs(other)))
+                work[..., :n] = np.ldexp(value, -adj)
+                exponent[..., :n] = le + adj
+                state = np.empty_like(work)
+                state[..., :n] = np.ldexp(other, -adj)
+                state[..., n] = 0.0
+                near = n * (n + 1) / 2 * distance <= 1e-3
+                if np.any(near):
+                    p = _endpoint_zonal(n, distance, sign[..., 0])
+                    work[..., 0] = np.where(
+                        near, np.ldexp(p, -exponent[..., 0]), work[..., 0]
+                    )
+                last, le = work, exponent
+                previous, current = current, np.ldexp(work, exponent)
+            if gradient:
+                yield n, current, _north(n, current), _east(n, previous)
+            else:
+                yield n, current, None, None
+
+
 def associated_legendre(degree, latitude):
     r"""Evaluate fully normalised real Legendre functions and polar limits.
 
