@@ -8,7 +8,7 @@ from scipy.special import roots_legendre
 
 from ._coefficients import Harmonics, _check_input, _degree, _real, harmonic_size
 from ._legendre import _band, _latitudes, _rows
-from ._longitude import longitude_count, longitude_synthesis
+from ._longitude import _sampling_count, longitude_count, longitude_synthesis
 from ._synthesis import AngularField, _blocks, _sites
 
 
@@ -49,12 +49,13 @@ def gauss_legendre_grid(degree, *, origin=0.0):
     return Quadrature(np.arcsin(nodes), lon, weights / 2)
 
 
-def _grid(degree, latitude, longitude, block_size):
+def _grid(degree, latitude, longitude, block_size, *, sample_count=None):
     phi, lam = _latitudes(latitude), _real(longitude)
     if phi.ndim != 1 or not _degree(block_size):
         raise ValueError("Expected a latitude vector and positive block size")
-    count = longitude_count(lam)
-    if count < 2 * _band(degree) + 1:
+    count = _sampling_count(lam, sample_count)
+    minimum = 2 * _band(degree) + 1
+    if sample_count is None and count < minimum:
         raise ValueError("Insufficient longitude samples")
     return phi, lam, count
 
@@ -83,8 +84,10 @@ def _weighted_orders(p, c, s, weight):
     return weighted * (c - 1j * s)
 
 
-def grid_synthesis(field, latitude, longitude, *, degree_weights=None, block_size=64):
-    """Evaluate a band-limited field on complete, regular longitude circles.
+def grid_synthesis(
+    field, latitude, longitude, *, degree_weights=None, block_size=64, sample_count=None
+):
+    """Evaluate a band-limited field on regular longitude circles or aligned crops.
 
     Parameters
     ----------
@@ -93,13 +96,18 @@ def grid_synthesis(field, latitude, longitude, *, degree_weights=None, block_siz
     latitude, longitude : array_like
         Vectors of geocentric latitude and east longitude in radians.
         Rows may repeat. Longitudes follow :func:`longitude_count` and
-        must resolve the highest order in both quadratures.
+        must resolve the highest order in both quadratures unless sample_count
+        is supplied.
     degree_weights : array_like, optional
         Finite multipliers for degrees 0 to L. Supply shape (L+1,) or
         (latitude.size, L+1) for independent multipliers per ring.
         Defaults to unity.
     block_size : int, optional
         Maximum simultaneous latitude rows, default 64.
+    sample_count : int, optional
+        Explicit full-circle node count as in :func:`longitude_synthesis`.
+        Allows underresolved nodes and aligned crops, without changing
+        per-ring degree weights. Does not change analysis or adjoint grids.
 
     Returns
     -------
@@ -117,7 +125,9 @@ def grid_synthesis(field, latitude, longitude, *, degree_weights=None, block_siz
     """
     if not isinstance(field, Harmonics):
         raise TypeError("Expected Harmonics")
-    phi, lam, _ = _grid(field.degree, latitude, longitude, block_size)
+    phi, lam, _ = _grid(
+        field.degree, latitude, longitude, block_size, sample_count=sample_count
+    )
     weights = None
     if degree_weights is not None:
         _check_input(degree_weights)
@@ -142,7 +152,7 @@ def grid_synthesis(field, latitude, longitude, *, degree_weights=None, block_siz
                 orders[:, : n + 1] += _weighted_orders(p, c, s, w[..., n, None])
             offset = end
         orders[:, 1:] *= 0.5
-        result[part] = longitude_synthesis(orders, lam)
+        result[part] = longitude_synthesis(orders, lam, sample_count=sample_count)
     return result
 
 
