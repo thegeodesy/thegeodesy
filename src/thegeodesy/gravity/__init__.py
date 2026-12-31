@@ -4,6 +4,11 @@ from ._attraction import slab_attraction, spherical_cap_attraction
 from ._comparison import GravityComparison
 from ._deflections import FiniteDeflection, finite_deflection
 from ._functionals import DisturbingFunctionals, disturbing_functionals
+from ._grid_responses import (
+    GridFieldResponse,
+    GridParameterPullback,
+    HarmonicGridLinearisation,
+)
 from ._harmonics import (
     HarmonicField,
     SelectedHarmonicField,
@@ -49,9 +54,12 @@ __all__ = [
     "FiniteDeflection",
     "GravityComparison",
     "GravityObservables",
+    "GridFieldResponse",
+    "GridParameterPullback",
     "HarmonicEvaluation",
     "HarmonicField",
     "HarmonicGridEvaluation",
+    "HarmonicGridLinearisation",
     "HarmonicRingEvaluation",
     "HarmonicSamples",
     "LevelEllipsoid",
