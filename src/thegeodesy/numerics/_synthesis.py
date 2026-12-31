@@ -72,7 +72,7 @@ def _blocks(degree, phi, lam, weights, block_size):
         )
 
 
-def _series(field, lat, cos, sin, weights, gradient):
+def _degree_sums(field, lat, cos, sin, gradient):
     # Retain degree sums for pairwise reduction, never a site-by-coefficient
     # matrix. The final axis is contiguous even for a one-site block.
     totals = np.empty((3 if gradient else 1, lat.size, field.degree + 1))
@@ -87,6 +87,11 @@ def _series(field, lat, cos, sin, weights, gradient):
             totals[1, :, n] = np.sum(d * aligned, axis=1)
             totals[2, :, n] = np.sum(e * (s * a - c * b), axis=1)
         start = stop
+    return totals
+
+
+def _series(field, lat, cos, sin, weights, gradient):
+    totals = _degree_sums(field, lat, cos, sin, gradient)
     if weights is not None:
         totals *= weights
     return totals.sum(axis=-1)
