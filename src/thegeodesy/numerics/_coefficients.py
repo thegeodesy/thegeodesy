@@ -134,8 +134,8 @@ def _unnormalised_row(values, scale, exponent, phase, *, inverse, degree, powers
 
 def _convert_packed(cosine, sine, normalisation, csphase, *, inverse, exponents=None):
     raw = _unnormalised(normalisation)
-    # Reject loss of wider inputs before exponent-aware conversion.
-    with np.errstate(over="raise", under="raise") if raw else np.errstate():
+    # Diagnose range loss when narrowing wider input before scaling.
+    with np.errstate(over="raise", under="raise"):
         c, s = _real(cosine), _real(sine)
     if c.ndim != 1 or c.shape != s.shape or not c.size:
         raise ValueError("Expected two matching non-empty vectors")
@@ -156,7 +156,7 @@ def _convert_packed(cosine, sine, normalisation, csphase, *, inverse, exponents=
         powers = tuple(_binary_exponent(v, c.shape) for v in exponents)
     result = np.empty_like(c), np.empty_like(s)
     start = 0
-    with np.errstate(over="raise"):
+    with np.errstate(over="raise", under="ignore"):
         for n in range(degree + 1):
             stop = start + n + 1
             if factors is None:
@@ -179,6 +179,15 @@ def _convert_packed(cosine, sine, normalisation, csphase, *, inverse, exponents=
                 else:
                     np.multiply(vector[start:stop], scale, out=out[start:stop])
             start = stop
+
+    # Each diagonal factor is nonzero. Keep rounded subnormals, but
+    # report loss of an entire coefficient without a full-size mask.
+    # Raw conversion already checks each row. Other inverse factors
+    # have magnitude at least one, so only forward scaling can lose terms.
+    if not inverse and normalisation in ("schmidt", "orthonormal"):
+        for before, after in zip((c, s), result, strict=True):
+            if np.count_nonzero(before) != np.count_nonzero(after):
+                raise FloatingPointError("Nonzero coefficient underflows")
     return result
 
 
@@ -192,6 +201,11 @@ class Harmonics:
         Finite numerical magnitudes in matching units. Each packed vector has
         length (L+1)(L+2)/2 through maximum degree L, in increasing degree n
         then order m. Supply every entry including C00 and zero S(n,0).
+
+    Raises
+    ------
+    FloatingPointError
+        If casting wider input to binary64 overflows or underflows.
 
     Notes
     -----
@@ -215,7 +229,8 @@ class Harmonics:
     sine: np.ndarray
 
     def __post_init__(self):
-        c, s = _real(self.cosine), _real(self.sine)
+        with np.errstate(over="raise", under="raise"):
+            c, s = _real(self.cosine), _real(self.sine)
         if c.ndim != 1 or c.shape != s.shape or not c.size:
             raise ValueError("Expected two matching non-empty vectors")
         if harmonic_size(self.degree) != c.size:
@@ -265,8 +280,9 @@ class Harmonics:
         Raises
         ------
         FloatingPointError
-            If unnormalised conversion overflows or a nonzero coefficient
-            rounds to zero.
+            If casting wider input to binary64 overflows or underflows,
+            or if basis conversion overflows or rounds a nonzero coefficient
+            to zero. Nonzero subnormal results can have reduced precision.
 
         Examples
         --------
@@ -329,7 +345,6 @@ class Harmonics:
             are divided by sqrt(2n+1) and sqrt(4 pi), respectively.
             Unnormalised input divides by N_nm = sqrt((2-delta_m0)
             (2n+1) (n-m)!/(n+m)!), without forming its reciprocal.
-            Unrepresentable nonzero outputs raise FloatingPointError.
         csphase : bool, optional
             If True, remove the input phase by reversing every odd order.
 
@@ -337,9 +352,15 @@ class Harmonics:
         -------
         Harmonics
             The same series in the fully normalised, phase-free basis.
+
+        Raises
+        ------
+        FloatingPointError
+            If casting wider input to binary64 overflows or underflows,
+            or if basis conversion overflows or rounds a nonzero coefficient
+            to zero. Nonzero subnormal results can have reduced precision.
         """
-        raw = _unnormalised(normalisation)
-        with np.errstate(over="raise", under="raise") if raw else np.errstate():
+        with np.errstate(over="raise", under="raise"):
             a = _real(values)
         if a.ndim != 3 or a.shape[0] != 2 or a.shape[1] != a.shape[2] or not a.shape[1]:
             raise ValueError("Expected two non-empty square tables")
@@ -349,12 +370,9 @@ class Harmonics:
             raise ValueError("Non-zero coefficients above the diagonal")
         n = a.shape[1] - 1
         index = np.tril_indices(n + 1)
-        if raw:
-            return cls.from_packed(
-                a[0][index], a[1][index], normalisation=normalisation, csphase=csphase
-            )
-        c, s = a * _scale(n, normalisation, csphase)
-        return cls(c[index], s[index])
+        return cls.from_packed(
+            a[0][index], a[1][index], normalisation=normalisation, csphase=csphase
+        )
 
     def arrays(self, *, normalisation="4pi", csphase=False) -> np.ndarray:
         """Return two square tables in the requested output basis.
@@ -453,22 +471,17 @@ def packed_basis_response(
     if standard_deviation and any(np.any(v < 0) for v in (c, s) if v is not None):
         raise ValueError("Standard deviations must be nonnegative")
 
-    # Keep representable subnormals. A diagonal scale with no zero factors
-    # preserves the number of nonzero responses in each channel.
-    with np.errstate(under="ignore"):
-        converted = _convert_packed(
-            np.zeros_like(s) if c is None else c,
-            np.zeros_like(c) if s is None else s,
-            normalisation,
-            csphase and not standard_deviation,
-            inverse=inverse,
-            exponents=exponents,
-        )
-    for i, vector in enumerate((c, s)):
-        if vector is None:
-            if exponents is not None and np.any(exponents[i]):
+    converted = _convert_packed(
+        np.zeros_like(s) if c is None else c,
+        np.zeros_like(c) if s is None else s,
+        normalisation,
+        csphase and not standard_deviation,
+        inverse=inverse,
+        exponents=exponents,
+    )
+    if exponents is not None:
+        for vector, power in zip((c, s), exponents, strict=True):
+            if vector is None and np.any(power):
                 raise ValueError("Missing channels require zero exponents")
-        elif np.count_nonzero(vector) != np.count_nonzero(converted[i]):
-            raise FloatingPointError("Nonzero basis response underflows")
 
     return (None if c is None else converted[0], None if s is None else converted[1])
