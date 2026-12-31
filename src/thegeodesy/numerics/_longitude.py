@@ -6,7 +6,7 @@
 import numpy as np
 from scipy.fft import irfft
 
-from ._coefficients import _check_input, _real
+from ._coefficients import _check_input, _degree, _real
 from ._legendre import _latitudes
 
 
@@ -28,7 +28,21 @@ def longitude_count(longitude):
     return count
 
 
-def longitude_synthesis(orders, longitude, *, origin=0.0):
+def _sampling_count(lon, sample_count):
+    if sample_count is None:
+        return longitude_count(lon)
+    count = _degree(sample_count)
+    if not count or lon.ndim != 1 or not 0 < lon.size <= count + 1:
+        raise ValueError("Expected a positive ring count and non-empty aligned crop")
+    if count > np.iinfo(np.intp).max or np.any(np.diff(lon) <= 0):
+        raise ValueError("Expected a representable count and increasing meridians")
+    ideal = 2 * np.pi / count * np.arange(lon.size)
+    if np.any(abs((lon - lon[0]) - ideal) > 1e-12):
+        raise ValueError("Expected eastward nodes aligned with the sampling count")
+    return count
+
+
+def longitude_synthesis(orders, longitude, *, origin=0.0, sample_count=None):
     r"""Synthesise a real Fourier series on a regular longitude circle.
 
     Parameters
@@ -39,9 +53,19 @@ def longitude_synthesis(orders, longitude, *, origin=0.0):
         amplitudes C_m and S_m. Negative orders are complex conjugates.
     longitude : array_like
         East longitudes in radians as for :func:`longitude_count`.
-        Require at least 2L+1 distinct samples for maximum order L.
+        Require at least 2L+1 distinct samples for maximum order L unless
+        sample_count is supplied.
     origin : float, optional
         Reference meridian in radians, default Greenwich.
+    sample_count : int, optional
+        Explicit number N of distinct nodes on the full output circle.
+        Supply an eastward contiguous crop with spacing 2 pi/N, starting
+        at any meridian, or the complete circle with optional repeated
+        endpoint. Evaluate on the smallest resolved multiple of N, then
+        take every qth node, q = ceil((2L+1)/N). Short crops of highly
+        oversampled circles use direct Fourier sums to bound workspace.
+        High orders can alias in the returned samples. None keeps the
+        original complete resolved circle requirement.
 
     Returns
     -------
@@ -50,23 +74,50 @@ def longitude_synthesis(orders, longitude, *, origin=0.0):
         in the input units. The inverse FFT evaluates
         :math:`\sum_{m=-L}^L F_m e^{im(\lambda-\lambda_0)}`.
         A repeated endpoint is copied exactly and receives no weighting.
+
+    Examples
+    --------
+    >>> np.round(longitude_synthesis([0, 0, 0.5], [0, np.pi],
+    ...                     sample_count=2), 14).tolist()
+    [1.0, 1.0]
     """
     lon, origin = _real(longitude), _real(origin)
-    count = longitude_count(lon)
+    count = _sampling_count(lon, sample_count)
     _check_input(orders)
     values = np.asarray(orders)
     if values.dtype.kind not in "fiuc" or values.ndim == 0 or not values.shape[-1]:
         raise ValueError("Expected numerical Fourier orders along the final axis")
     if origin.ndim or not np.all(np.isfinite(values)) or np.any(values[..., 0].imag):
         raise ValueError("Require scalar origin, finite orders and real order zero")
-    if 2 * values.shape[-1] - 1 > count:
+    minimum = 2 * values.shape[-1] - 1
+    if sample_count is None and minimum > count:
         raise ValueError("Too few distinct meridians for both quadratures")
+    # Avoid a full-circle allocation for a small crop of a fine grid.
+    # Otherwise the transform length is bounded by a small multiple of
+    # the input order count and the requested output length.
+    if count > 4 * max(minimum, lon.size):
+        result = np.empty(
+            values.shape[:-1] + lon.shape, dtype=np.result_type(values.real, float)
+        )
+        orders = np.arange(1, values.shape[-1])
+        for j, angle in enumerate(lon):
+            phase = np.exp(1j * orders * (angle - origin))
+            result[..., j] = values[..., 0].real + 2 * np.sum(
+                (values[..., 1:] * phase).real, axis=-1
+            )
+        if not np.isfinite(result).all():
+            raise FloatingPointError("Longitude series exceeds floating-point range")
+        return result
+
+    stride = (minimum + count - 1) // count
     phase = np.exp(1j * np.arange(values.shape[-1]) * (lon[0] - origin))
-    result = irfft(values * phase, n=count, norm="forward")
+    result = irfft(values * phase, n=count * stride, norm="forward")[..., ::stride]
     if not np.isfinite(result).all():
         raise FloatingPointError("Longitude series exceeds floating-point range")
-    if count == lon.size:
-        return result
+    if lon.size <= count:
+        if lon.size == count and stride == 1:
+            return result
+        return result[..., : lon.size].copy()
     return np.concatenate((result, result[..., :1]), axis=-1)
 
 

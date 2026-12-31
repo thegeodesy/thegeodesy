@@ -18,7 +18,11 @@ from ._normal import (
     surface_gravity,
     zonal_potential,
 )
-from ._observations import GravityObservables, harmonic_observables
+from ._observations import (
+    GravityObservables,
+    SelectedGravityObservables,
+    harmonic_observables,
+)
 from ._prism import PrismField, prism_field
 from ._sampling import (
     HarmonicEvaluation,
@@ -47,6 +51,7 @@ __all__ = [
     "NormalField",
     "PrismField",
     "RadialGravity",
+    "SelectedGravityObservables",
     "SelectedHarmonicField",
     "ShellMass",
     "TidalField",
