@@ -27,6 +27,7 @@ from ._observations import (
 from ._prism import PrismField, prism_field
 from ._sampling import (
     HarmonicEvaluation,
+    HarmonicGridEvaluation,
     HarmonicRingEvaluation,
     HarmonicSamples,
     evaluate_harmonic_rings,
@@ -50,6 +51,7 @@ __all__ = [
     "GravityObservables",
     "HarmonicEvaluation",
     "HarmonicField",
+    "HarmonicGridEvaluation",
     "HarmonicRingEvaluation",
     "HarmonicSamples",
     "LevelEllipsoid",

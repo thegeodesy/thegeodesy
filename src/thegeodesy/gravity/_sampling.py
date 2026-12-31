@@ -7,6 +7,7 @@ import numpy as np
 from thegeodesy import u
 from thegeodesy.data import ObservationVector
 from thegeodesy.fields import (
+    FieldGrid,
     FieldSites,
     ScalarDerivatives,
     ScalarSamples,
@@ -64,25 +65,30 @@ class HarmonicEvaluation:
 def evaluate_harmonics(
     coefficients,
     latitude,
-    longitude,
-    radius,
+    longitude=None,
+    radius=None,
     *,
     gm,
     reference_radius,
     omega=None,
     block_size=64,
     quantities=None,
+    sample_count=None,
 ):
-    """Evaluate a nominal exterior series on broadcast coordinates.
+    """Evaluate a nominal exterior series on broadcast coordinates or a grid.
 
     Parameters
     ----------
     coefficients : Harmonics
         Fully normalised real coefficients in the body-fixed axes.
-    latitude, longitude : pint.Quantity
-        Geocentric latitude in [-90, 90] degrees and east longitude in
-        angular units. Longitude fixes the meridian at a pole.
-    radius : pint.Quantity
+    latitude : pint.Quantity or FieldGrid
+        Geocentric latitude in [-90, 90] degrees in angular units, or a
+        labelled grid of geodetic coordinates on its reference ellipsoid.
+        For a grid omit longitude and radius.
+    longitude : pint.Quantity, optional
+        East longitude in angular units. Required with geocentric latitude.
+        Longitude fixes the meridian at a pole.
+    radius : pint.Quantity, optional
         Positive distance from the origin. Equal-length vectors describe
         paired points. Use explicit singleton axes for a product grid.
     gm, reference_radius : pint.Quantity
@@ -92,14 +98,18 @@ def evaluate_harmonics(
         Nonnegative scalar angular speed about z. Includes centrifugal
         potential and acceleration when supplied.
     block_size : int, optional
-        Maximum sites per synthesis block, default 64.
+        Maximum sites per paired block or latitudes per ring block,
+        default 64.
     quantities : sequence of str, optional
         Select quantities as for `harmonic_field`. Vector projections require
         the vector to be requested.
+    sample_count : int, optional
+        Grid-only full-circle node count for aligned crops. Irregular or
+        varying-radius grids use paired blocks in original order.
 
     Returns
     -------
-    HarmonicEvaluation
+    HarmonicEvaluation or HarmonicGridEvaluation
         Coordinates, potential and spherical gradient as in
         `harmonic_field`, with Cartesian and angular projections. No
         convergence check is made below the reference radius.
@@ -117,7 +127,30 @@ def evaluate_harmonics(
     ...     reference_radius=6000*u.km)
     >>> f.cartesian.shape
     (2, 3)
+    >>> from thegeodesy.geometry import Ellipsoid
+    >>> grid = FieldGrid([0]*u.deg, [0,180]*u.deg, 0*u.m,
+    ...                  Ellipsoid("sphere", "Earth", 2*u.m, 0), "F",
+    ...                  column_labels=("first", "second"))
+    >>> result = evaluate_harmonics(Harmonics([1],[0]), grid,
+    ...                             gm=4*u.m**3/u.s**2, reference_radius=2*u.m)
+    >>> result.support.column_labels, result.field.outward.magnitude.tolist()
+    (('first', 'second'), [[-1.0, -1.0]])
     """
+    if isinstance(latitude, FieldGrid):
+        if longitude is not None or radius is not None:
+            raise ValueError("A FieldGrid already defines the coordinates")
+        return _evaluate_grid(
+            coefficients,
+            latitude,
+            gm=gm,
+            reference_radius=reference_radius,
+            omega=omega,
+            block_size=block_size,
+            quantities=quantities,
+            sample_count=sample_count,
+        )
+    if sample_count is not None:
+        raise ValueError("sample_count requires a FieldGrid")
     phi, lam, r = np.broadcast_arrays(
         _latitude(latitude), _values(longitude, u.rad), _values(radius, u.m)
     )
@@ -231,6 +264,8 @@ class HarmonicRingEvaluation(HarmonicEvaluation):
         angle = self.tilt.m_as(u.rad)
         c, s = np.cos(angle), np.sin(angle)
         field = self.field
+        if field.outward is None:
+            raise ValueError("Vector was not requested")
         return (
             c * field.outward + s * field.north,
             -s * field.outward + c * field.north,
@@ -446,4 +481,143 @@ def evaluate_harmonic_rings(
         grid(phi) * u.rad,
         grid(h) * u.m,
         grid(geometry.tilt.m_as(u.rad)) * u.rad,
+    )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class HarmonicGridEvaluation(HarmonicRingEvaluation):
+    """Physical field on its native labelled support, with a dispatch indicator."""
+
+    support: FieldGrid
+    used_rings: bool
+
+    @property
+    def mask(self):
+        """Excluded nodes in original row and column order."""
+        return self.support.mask
+
+
+def _evaluate_grid(
+    coefficients,
+    support,
+    *,
+    gm,
+    reference_radius,
+    omega,
+    block_size,
+    quantities,
+    sample_count,
+):
+    from thegeodesy.geometry import geodetic_to_geocentric
+    from thegeodesy.geometry._position import _latitude as _geodetic_latitude
+    from thegeodesy.numerics._coefficients import _degree
+    from thegeodesy.numerics._longitude import _sampling_count
+
+    from ._harmonics import _points
+
+    if not _degree(block_size):
+        raise ValueError("Block size must be positive")
+    if sample_count is not None and not _degree(sample_count):
+        raise ValueError("sample_count must be positive")
+    # As in FieldGrid, check the pole in the supplied angular unit.
+    phi = _geodetic_latitude(support.latitude)
+    lon = _values(support.longitude, u.rad)
+    h = _values(support.height, u.m)
+    if h.ndim == 1:
+        h = h[:, None]
+    h = np.broadcast_to(h, support.shape)
+    kw = dict(
+        gm=gm, reference_radius=reference_radius, omega=omega, block_size=block_size
+    )
+    # Validate selection independently of dispatch, matching harmonic_field.
+    # Selective requests that omit either potential or vector use the paired
+    # path rather than computing unrequested physical quantities.
+    complete = quantities is None
+    if isinstance(quantities, (tuple, list)) and len(quantities) == 3:
+        complete = all(isinstance(name, str) for name in quantities) and set(
+            quantities
+        ) == {"potential", "vector", "radial_second"}
+    if phi.ndim == 1:
+        # Require exact equality of the converted heights in each row.
+        # Also compare input magnitudes to avoid accidental grouping after
+        # unit conversion rounding, even if the radii coincide in binary64.
+        raw = np.asarray(support.height.magnitude)
+        constant = (
+            raw.ndim < 2
+            or raw.shape[1] == 1
+            or (np.all(raw == raw[:, :1]) and np.all(h == h[:, :1]))
+        )
+        reverse = len(lon) > 1 and np.all(np.diff(lon) < 0)
+        ordered = lon[::-1] if reverse else lon
+        try:
+            count = _sampling_count(ordered, sample_count)
+        except ValueError:
+            aligned = False
+        else:
+            # The Fourier sampler allows a small alignment tolerance.
+            # For labelled coordinates use paired evaluation if the shift
+            # exceeds roundoff in the origin, spacing and unit conversion.
+            offset = 2 * np.pi / count * np.arange(len(ordered))
+            scale = np.maximum(1.0, abs(ordered[0]) + offset)
+            aligned = np.all(
+                abs((ordered - ordered[0]) - offset) <= 8 * np.finfo(float).eps * scale
+            )
+        if complete and constant and aligned:
+            try:
+                rings = evaluate_harmonic_rings(
+                    coefficients,
+                    phi * u.rad,
+                    ordered * u.rad,
+                    h[:, 0] * u.m,
+                    ellipsoid=support.ellipsoid,
+                    sample_count=sample_count,
+                    **kw,
+                )
+            except FloatingPointError:
+                # All five Fourier components are formed by the ring kernel;
+                # a representable paired result may still exist.
+                pass
+            else:
+
+                def restore(q):
+                    return q[:, ::-1] if reverse else q
+
+                field = SelectedHarmonicField(*(restore(q) for q in rings.field))
+                if quantities is None:
+                    field = HarmonicField(*field[:4])
+                return HarmonicGridEvaluation(
+                    restore(rings.latitude),
+                    restore(rings.longitude),
+                    restore(rings.radius),
+                    omega,
+                    field,
+                    restore(rings.geodetic_latitude),
+                    restore(rings.height),
+                    restore(rings.tilt),
+                    support,
+                    True,
+                )
+        phi, lon = np.broadcast_arrays(phi[:, None], lon[None, :])
+    # Keep only output coordinates at full grid size. Transform irregular
+    # nodes in bounded blocks before the paired recurrence so its scale
+    # selection is consistent across all blocks.
+    psi, radius, tilt = np.empty((3, *support.shape))
+    for part, lat, lam, height in _points(phi, lon, h, block_size):
+        coordinates = geodetic_to_geocentric(
+            lat * u.rad, lam * u.rad, height * u.m, ellipsoid=support.ellipsoid
+        )
+        psi.flat[part] = coordinates.latitude.m_as(u.rad)
+        radius.flat[part] = coordinates.radius.m_as(u.m)
+        tilt.flat[part] = coordinates.tilt.m_as(u.rad)
+    angles = (u.Quantity(psi, u.rad), u.Quantity(lon, u.rad), u.Quantity(radius, u.m))
+    field = harmonic_field(coefficients, *angles, quantities=quantities, **kw)
+    return HarmonicGridEvaluation(
+        *angles,
+        omega,
+        field,
+        u.Quantity(phi, u.rad),
+        u.Quantity(h, u.m),
+        u.Quantity(tilt, u.rad),
+        support,
+        False,
     )
