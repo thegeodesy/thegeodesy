@@ -7,7 +7,12 @@ from ._cell_integrals import CellIntegral, integrate_cells
 from ._coefficients import Harmonics, harmonic_index, harmonic_size
 from ._integrals import legendre_moments, legendre_product_integrals
 from ._legendre import LegendreTerms, associated_legendre, legendre
-from ._longitude import longitude_count, longitude_synthesis, zonal_orders
+from ._longitude import (
+    longitude_adjoint,
+    longitude_count,
+    longitude_synthesis,
+    zonal_orders,
+)
 from ._planar import planar_kernel
 from ._synthesis import AngularField, synthesis
 from ._transforms import (
@@ -38,6 +43,7 @@ __all__ = [
     "legendre",
     "legendre_moments",
     "legendre_product_integrals",
+    "longitude_adjoint",
     "longitude_count",
     "longitude_synthesis",
     "planar_kernel",

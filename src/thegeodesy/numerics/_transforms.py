@@ -3,12 +3,16 @@
 from typing import NamedTuple
 
 import numpy as np
-from scipy.fft import rfft
 from scipy.special import roots_legendre
 
 from ._coefficients import Harmonics, _check_input, _degree, _real, harmonic_size
 from ._legendre import _band, _latitudes, _rows
-from ._longitude import _sampling_count, longitude_count, longitude_synthesis
+from ._longitude import (
+    _longitude_projections,
+    _sampling_count,
+    longitude_count,
+    longitude_synthesis,
+)
 from ._synthesis import AngularField, _blocks, _sites
 
 
@@ -65,23 +69,37 @@ def _strips(phi, block_size):
         yield slice(first, first + int(block_size))
 
 
-def _weighted_orders(p, c, s, weight):
-    """Avoid losing a representable term when scaling its basis value."""
-    with np.errstate(over="raise", under="raise"):
+def _weighted_orders(p, c, s, weight, exponent=None):
+    """Combine the degree basis, multiplier and optionally scaled projections."""
+    if exponent is None:
         try:
-            weighted = p * weight
+            with np.errstate(over="raise", under="raise"):
+                weighted = p * weight
         except FloatingPointError:
-            # Combine exponents only after all three mantissas are multiplied.
-            pm, pe = np.frexp(p)
-            wm, we = np.frexp(weight)
+            exponent = 0
+        else:
+            return weighted * (c - 1j * s)
 
-            def component(values):
-                m, e = np.frexp(values)
-                with np.errstate(under="ignore"):
-                    return np.ldexp(pm * wm * m, pe + we + e)
+    # Restore the binary scale only after combining all three mantissas.
+    pm, pe = np.frexp(p)
+    wm, we = np.frexp(weight)
 
-            return component(c) - 1j * component(s)
-    return weighted * (c - 1j * s)
+    def component(values):
+        m, e = np.frexp(values)
+        with np.errstate(over="raise", under="ignore"):
+            return np.ldexp(pm * wm * m, pe + we + e + exponent)
+
+    return component(c) - 1j * component(s)
+
+
+def _ring_weights(degree_weights, degree, size):
+    if degree_weights is None:
+        return None
+    _check_input(degree_weights)
+    weights = np.asarray(degree_weights)
+    if weights.shape not in {(degree + 1,), (size, degree + 1)}:
+        raise ValueError("Expected degree weights for all rings or one per ring")
+    return _real(weights) if weights.ndim == 1 else weights
 
 
 def grid_synthesis(
@@ -107,7 +125,7 @@ def grid_synthesis(
     sample_count : int, optional
         Explicit full-circle node count as in :func:`longitude_synthesis`.
         Allows underresolved nodes and aligned crops, without changing
-        per-ring degree weights. Does not change analysis or adjoint grids.
+        per-ring degree weights. Analysis keeps its resolved grid requirement.
 
     Returns
     -------
@@ -128,14 +146,7 @@ def grid_synthesis(
     phi, lam, _ = _grid(
         field.degree, latitude, longitude, block_size, sample_count=sample_count
     )
-    weights = None
-    if degree_weights is not None:
-        _check_input(degree_weights)
-        weights = np.asarray(degree_weights)
-        if weights.shape not in {(field.degree + 1,), (phi.size, field.degree + 1)}:
-            raise ValueError("Expected degree weights for all rings or one per ring")
-        if weights.ndim == 1:
-            weights = _real(weights)
+    weights = _ring_weights(degree_weights, field.degree, phi.size)
     result = np.empty((phi.size, lam.size))
     for part in _strips(phi, block_size):
         orders = np.zeros((phi[part].size, field.degree + 1), dtype=complex)
@@ -163,30 +174,87 @@ def _samples(data, shape):
     return samples
 
 
-def grid_adjoint(values, degree, latitude, longitude, *, block_size=64):
-    """Apply the Euclidean transpose of unweighted :func:`grid_synthesis`.
+def grid_adjoint(
+    values,
+    degree,
+    latitude,
+    longitude,
+    *,
+    degree_weights=None,
+    block_size=64,
+    sample_count=None,
+):
+    """Apply the Euclidean transpose of :func:`grid_synthesis`.
 
-    Supply real samples in latitude rows and longitude columns, target
-    degree and grid arguments as for synthesis. Return :class:`Harmonics`
-    in sample units. Each sample enters once, including both endpoints
-    on a grid with a repeated meridian. No quadrature weights are applied.
+    Parameters
+    ----------
+    values : array_like
+        Finite real samples with one row per latitude and one column per
+        longitude. Both endpoints on a repeated meridian contribute.
+    degree : int
+        Maximum output degree from 0 to 2190.
+    latitude, longitude : array_like
+        Geocentric latitudes and east longitudes in radians, as for
+        :func:`grid_synthesis`.
+    degree_weights : array_like, optional
+        Degree multipliers of shape (degree+1,) or (latitude.size, degree+1).
+        Supply the same multipliers as in synthesis. Defaults to unity.
+    block_size : int, optional
+        Maximum simultaneous latitude rows, default 64.
+    sample_count : int, optional
+        Full-circle node count for a coarse ring or an aligned crop.
+        Defaults to requiring a complete resolved grid.
+
+    Returns
+    -------
+    Harmonics
+        Coefficient responses in sample units times the degree multipliers.
+        This transpose applies no quadrature weights.
+
+    Examples
+    --------
+    >>> grid_adjoint([[2, 3]], 0, [0], [0, 2*np.pi],
+    ...              degree_weights=[2], sample_count=1).cosine.tolist()
+    [10.0]
     """
     degree = _band(degree)
-    phi, lam, count = _grid(degree, latitude, longitude, block_size)
+    phi, lam, count = _grid(
+        degree, latitude, longitude, block_size, sample_count=sample_count
+    )
     data = _samples(values, (len(phi), len(lam)))
-    orders = np.arange(degree + 1)
-    phase = np.exp(1j * lam[0] * orders)
+    weights = _ring_weights(degree_weights, degree, phi.size)
     c, s = np.zeros((2, harmonic_size(degree)))
     for part in _strips(phi, block_size):
-        rings = data[part, :count]
-        if count < lam.size:
-            rings = rings.copy()
-            rings[:, 0] += data[part, -1]
-        projections = rfft(rings, axis=1)[:, : degree + 1].conj() * phase
+        samples = data[part]
+        w = weights
+        exponent = None
+        if w is not None:
+            if w.ndim == 2:
+                w = _real(w[part])
+            # Leave room for a sum of all samples and complex phase products.
+            # Scale extreme rings independently before the projection. A
+            # compensating degree multiplier may make the final value finite.
+            peak = np.maximum(samples.max(axis=1), -samples.min(axis=1))
+            power = np.frexp(peak[:, None])[1]
+            high = np.finfo(float).maxexp - lam.size.bit_length() - 2
+            low = np.finfo(float).minexp + np.finfo(float).nmant
+            shift = power - np.clip(power, low, high)
+            if np.any(shift):
+                exponent = shift
+                with np.errstate(under="ignore"):
+                    samples = np.ldexp(samples, -exponent)
+        projections = _longitude_projections(samples, degree, lam, 0.0, count)
         offset = 0
         for n, p, _, _ in _rows(degree, phi[part], gradient=False):
             end = offset + n + 1
-            terms = (p * projections[:, : n + 1]).sum(axis=0)
+            proj = projections[:, : n + 1]
+            terms = (
+                p * proj
+                if w is None
+                else _weighted_orders(
+                    p, proj.real, -proj.imag, w[..., n, None], exponent
+                )
+            ).sum(axis=0)
             c[offset:end] += terms.real
             s[offset:end] += terms.imag
             offset = end

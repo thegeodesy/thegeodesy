@@ -4,7 +4,7 @@
 # Copyright (c) 2019-2026 gMeterPy. Distributed under the MIT licence (LICENSE).
 
 import numpy as np
-from scipy.fft import irfft
+from scipy.fft import irfft, rfft
 
 from ._coefficients import _check_input, _degree, _real
 from ._legendre import _latitudes
@@ -40,6 +40,81 @@ def _sampling_count(lon, sample_count):
     if np.any(abs((lon - lon[0]) - ideal) > 1e-12):
         raise ValueError("Expected eastward nodes aligned with the sampling count")
     return count
+
+
+def _direct_sampling(count, minimum, size):
+    return count > 4 * max(minimum, size)
+
+
+def _longitude_projections(samples, degree, lon, origin, count):
+    """Unscaled sums of samples times positive complex phase."""
+    minimum = 2 * degree + 1
+    orders = np.arange(degree + 1)
+    if _direct_sampling(count, minimum, lon.size):
+        result = np.zeros((*samples.shape[:-1], degree + 1), dtype=complex)
+        for j, angle in enumerate(lon):
+            result += samples[..., j, None] * np.exp(1j * orders * (angle - origin))
+        return result
+    stride = (minimum + count - 1) // count
+    # Transpose crop and decimation by zero insertion; transpose seam
+    # duplication by adding its contribution to the first meridian.
+    fine = np.zeros((*samples.shape[:-1], count * stride))
+    length = min(count, lon.size)
+    fine[..., : length * stride : stride] = samples[..., :length]
+    if lon.size > count:
+        fine[..., 0] += samples[..., -1]
+    return rfft(fine, axis=-1)[..., : degree + 1].conj() * np.exp(
+        1j * orders * (lon[0] - origin)
+    )
+
+
+def longitude_adjoint(values, degree, longitude, *, origin=0.0, sample_count=None):
+    r"""Transpose real longitude synthesis in the Euclidean inner product.
+
+    Parameters
+    ----------
+    values : array_like
+        Finite real samples on the final axis, matching the longitude vector.
+    degree : int
+        Maximum Fourier order, non-negative.
+    longitude : array_like
+        East longitudes in radians as for :func:`longitude_synthesis`.
+    origin : float, optional
+        Reference meridian in radians, default Greenwich.
+    sample_count : int, optional
+        Explicit full-circle node count for coarse sampling and aligned
+        crops. Defaults to requiring a complete resolved ring.
+
+    Returns
+    -------
+    numpy.ndarray
+        Complex coefficient responses. The inner product with Fourier
+        coefficients F is Re(sum(conj(adjoint)*F)); order zero is real.
+        Positive orders carry the factor two in real synthesis. No
+        quadrature weights, normalisation for inversion, or restoration
+        of unresolved frequencies are implied.
+
+    Examples
+    --------
+    >>> longitude_adjoint([3], 0, [0]).tolist()
+    [(3+0j)]
+    """
+    lon, start = _real(longitude), _real(origin)
+    count = _sampling_count(lon, sample_count)
+    degree = _degree(degree)
+    if start.ndim:
+        raise ValueError("Expected a scalar origin")
+    if sample_count is None and count < 2 * degree + 1:
+        raise ValueError("Too few distinct meridians for both quadratures")
+    samples = _real(values)
+    if samples.ndim == 0 or samples.shape[-1] != lon.size:
+        raise ValueError("Sample shape does not match longitude")
+    result = _longitude_projections(samples, degree, lon, start, count).conj()
+    result[..., 0] = result[..., 0].real
+    result[..., 1:] *= 2
+    if not np.isfinite(result).all():
+        raise FloatingPointError("Longitude adjoint exceeds floating-point range")
+    return result
 
 
 def longitude_synthesis(orders, longitude, *, origin=0.0, sample_count=None):
@@ -95,7 +170,7 @@ def longitude_synthesis(orders, longitude, *, origin=0.0, sample_count=None):
     # Avoid a full-circle allocation for a small crop of a fine grid.
     # Otherwise the transform length is bounded by a small multiple of
     # the input order count and the requested output length.
-    if count > 4 * max(minimum, lon.size):
+    if _direct_sampling(count, minimum, lon.size):
         result = np.empty(
             values.shape[:-1] + lon.shape, dtype=np.result_type(values.real, float)
         )
