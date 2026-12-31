@@ -55,6 +55,6 @@ def test_packed_shapes_and_bound(monkeypatch):
         with pytest.raises(ValueError):
             Harmonics.from_packed(c, s)
     with pytest.raises(ValueError):
-        obj.packed(normalisation="unnormalised")
+        obj.packed(normalisation="unknown")
     with pytest.raises(TypeError):
         obj.packed(csphase=1)
