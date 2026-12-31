@@ -7,8 +7,10 @@ from ._atmosphere import (
     ussa76_pressure,
 )
 from ._loading import (
+    LoadCoefficientResponses,
     SurfaceLoadResponse,
     inverse_surface_load_coefficients,
+    surface_load_coefficient_responses,
     surface_load_coefficients,
     surface_load_response,
 )
@@ -16,6 +18,7 @@ from ._permanent import TideCorrections, permanent_tide, tide_c20, tide_correcti
 from ._tides import TideResponse, love_shida, tide_response
 
 __all__ = [
+    "LoadCoefficientResponses",
     "ReferencePressure",
     "SurfaceLoadResponse",
     "TideCorrections",
@@ -24,6 +27,7 @@ __all__ = [
     "love_shida",
     "permanent_tide",
     "reference_pressure",
+    "surface_load_coefficient_responses",
     "surface_load_coefficients",
     "surface_load_response",
     "tide_c20",
