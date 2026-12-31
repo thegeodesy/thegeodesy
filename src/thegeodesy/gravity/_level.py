@@ -265,6 +265,44 @@ class LevelEllipsoid:
         """Dimensionless b times polar gravity over a times equatorial gravity, less one."""
         return (1 - self.surface.flattening) * (1 + self.gravity_flattening) - 1
 
+    def compare_gravity(self, evaluation, *, reference_point=None):
+        """Compare gravity magnitudes at the observation or a specified point.
+
+        Parameters
+        ----------
+        evaluation : HarmonicEvaluation
+            Observed model field, including the same centrifugal convention
+            and angular rate as this reference.
+        reference_point : tuple of pint.Quantity, optional
+            Geocentric latitude, east longitude and positive radius, in
+            angular and length units, in the same body-fixed frame as the
+            evaluation. Supply matching observation shapes or scalars.
+            Defaults to the observation coordinates. No automatic height
+            continuation, frame transformation or datum correction is applied.
+
+        Returns
+        -------
+        GravityComparison
+            Gravity and closed-form normal gravity magnitudes, both points
+            and the reference ellipsoid. The signed difference is gravity
+            minus normal gravity, not a radial disturbance or a first-order
+            spherical anomaly.
+
+        Examples
+        --------
+        >>> from thegeodesy.numerics import Harmonics
+        >>> from thegeodesy.gravity import evaluate_harmonics
+        >>> sphere = LevelEllipsoid(Ellipsoid("sphere", "test", 2*u.m, 0),
+        ...                        20*u.m**3/u.s**2, 0*u.rad/u.s)
+        >>> field = evaluate_harmonics(Harmonics([1], [0]), 0*u.rad, 0*u.rad,
+        ...     2*u.m, gm=sphere.gm, reference_radius=sphere.a)
+        >>> float(sphere.compare_gravity(field).difference.m_as(u.m/u.s**2))
+        0.0
+        """
+        from ._comparison import _compare_gravity
+
+        return _compare_gravity(self, evaluation, reference_point)
+
     @property
     def mean_gravity(self):
         r"""Area mean from the flux of normal gravity over the ellipsoid.

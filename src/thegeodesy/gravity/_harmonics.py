@@ -1,5 +1,6 @@
 """Physical scaling of exterior real harmonic expansions."""
 
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import numpy as np
@@ -8,6 +9,7 @@ from thegeodesy.metrology import u
 from thegeodesy.numerics import Harmonics, synthesis
 from thegeodesy.numerics._coefficients import _degree
 from thegeodesy.numerics._legendre import _band
+from thegeodesy.numerics._synthesis import _degree_sums, _longitude_factors
 
 from ._level import _GM, _RATE
 from ._normal import _ACCEL, _POT, _latitude, _values
@@ -30,6 +32,84 @@ class HarmonicField(NamedTuple):
     def magnitude(self):
         """Return the non-negative acceleration norm in m/s²."""
         return np.hypot(self.outward, np.hypot(self.north, self.east))
+
+
+class SelectedHarmonicField(NamedTuple):
+    """Requested potential, spherical acceleration and second radial derivative.
+
+    Unrequested quantities are None. Units are m²/s², m/s² and s⁻²,
+    respectively. The vector uses outward, north and east axes.
+    """
+
+    potential: u.Quantity | None
+    outward: u.Quantity | None
+    north: u.Quantity | None
+    east: u.Quantity | None
+    radial_second: u.Quantity | None
+
+    @property
+    def magnitude(self):
+        """Return the acceleration norm, or None if the vector was omitted."""
+        if self.outward is None:
+            return None
+        return np.hypot(self.outward, np.hypot(self.north, self.east))
+
+
+def _selected(coefficients, phi, lam, r, mass, a, rate, block_size, quantities):
+    allowed = {"potential", "vector", "radial_second"}
+    if isinstance(quantities, str):
+        raise ValueError("Supply a sequence of requested quantities")
+    if not isinstance(quantities, Sequence) or not all(
+        isinstance(name, str) for name in quantities
+    ):
+        raise TypeError("Supply a sequence of quantity names")
+    requested = tuple(quantities)
+    if (
+        not requested
+        or not set(requested) <= allowed
+        or len(set(requested)) != len(requested)
+    ):
+        raise ValueError(
+            "Choose distinct potential, vector or radial_second quantities"
+        )
+    potential = "potential" in requested
+    vector = "vector" in requested
+    radial = "radial_second" in requested
+    active = (potential, vector, vector, vector, radial)
+    output = [np.empty(r.size) if flag else None for flag in active]
+    n = np.arange(coefficients.degree + 1) + 1
+    with np.errstate(over="raise", invalid="raise", under="ignore"):
+        for part, lat, lon, distance in _points(phi, lam, r, block_size):
+            weights = _powers(coefficients.degree, a, distance)
+            # One degree recurrence per block, even for all three quantities.
+            cosine, sine = _longitude_factors(lon[:, None], n - 1)
+            sums = _degree_sums(coefficients, lat, cosine, sine, vector)
+            sums *= weights
+            v = mass / distance
+            cos = np.where(abs(lat) == np.pi / 2, 0.0, np.cos(lat))
+            if potential or vector:
+                rotation = rate**2 * distance * cos
+            if potential:
+                output[0][part] = (
+                    v * sums[0].sum(axis=-1) + 0.5 * rotation * distance * cos
+                )
+            if vector:
+                g = v / distance
+                output[1][part] = -g * (sums[0] * n).sum(axis=-1) + rotation * cos
+                output[2][part] = g * sums[1].sum(axis=-1) - rotation * np.sin(lat)
+                output[3][part] = g * sums[2].sum(axis=-1)
+            if radial:
+                output[4][part] = (
+                    v / distance / distance * (sums[0] * n * (n + 1)).sum(axis=-1)
+                    + (rate * cos) ** 2
+                )
+    units = (_POT, _ACCEL, _ACCEL, _ACCEL, u.s**-2)
+    return SelectedHarmonicField(
+        *(
+            None if values is None else values.reshape(r.shape) * unit
+            for values, unit in zip(output, units, strict=True)
+        )
+    )
 
 
 def _constant(value, unit):
@@ -108,6 +188,7 @@ def harmonic_field(
     reference_radius,
     omega=None,
     block_size=64,
+    quantities=None,
 ):
     r"""Evaluate an exterior gravitational potential and its gradient.
 
@@ -131,19 +212,27 @@ def harmonic_field(
         for gravitation alone. Supply rad/s to include rotation.
     block_size : int, optional
         Maximum simultaneous sites, default 64.
+    quantities : sequence of str, optional
+        Select any of 'potential', 'vector' and 'radial_second'. The
+        second radial derivative holds the angles fixed. None preserves
+        the original potential and vector result.
 
     Returns
     -------
-    HarmonicField
+    HarmonicField or SelectedHarmonicField
         Potential and outward, north and east acceleration, in site order.
+        Explicit selection returns None for omitted quantities and includes
+        the second outward radial derivative in s⁻² if requested.
         For the monopole the outward component is negative.
 
     Notes
     -----
     For angular degree sums :math:`Y_n` the potential is
     :math:`V=GM/r\sum_n(a/r)^nY_n`. Differentiation multiplies each
-    term by :math:`-(n+1)/r` radially. The optional centrifugal
-    potential is :math:`\omega^2 r^2 \cos^2\phi/2`. Evaluation below
+    term by :math:`-(n+1)/r` for the first radial derivative and by
+    :math:`(n+1)(n+2)/r^2` for the second. The optional centrifugal
+    potential :math:`\omega^2 r^2 \cos^2\phi/2` contributes
+    :math:`\omega^2 \cos^2\phi` to the second derivative. Evaluation below
     the reference radius continues the finite expansion without testing
     physical convergence. See Barthelmes (2013), STR09/02, revised,
     https://icgem.gfz.de/docs/str-0902-revised.pdf.
@@ -157,9 +246,20 @@ def harmonic_field(
     ...     6400*u.km, gm=4.096e14*u.m**3/u.s**2, reference_radius=6400*u.km)
     >>> float(result.outward.m_as(u.m/u.s**2))
     -10.0
+    >>> radial = harmonic_field(Harmonics([1],[0]), 0*u.deg, 0*u.deg,
+    ...     6400*u.km, gm=4.096e14*u.m**3/u.s**2, reference_radius=6400*u.km,
+    ...     quantities=("radial_second",))
+    >>> float(radial.radial_second.m_as(u.s**-2))
+    3.125e-06
+    >>> radial.potential is None
+    True
     """
     mass, a, rate = _parameters(coefficients, gm, reference_radius, omega, block_size)
     phi, lam, r = _coordinates(latitude, longitude, radius)
+    if quantities is not None:
+        return _selected(
+            coefficients, phi, lam, r, mass, a, rate, block_size, quantities
+        )
     degree = coefficients.degree
     factors = -(np.arange(degree + 1) + 1)
     output = np.empty((4, r.size))

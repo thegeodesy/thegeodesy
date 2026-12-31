@@ -7,7 +7,7 @@ import numpy as np
 from thegeodesy.geometry._position import _latitude
 from thegeodesy.metrology import u
 
-from ._harmonics import HarmonicField
+from ._harmonics import HarmonicField, SelectedHarmonicField
 from ._normal import _ACCEL, _POT, _values
 
 
@@ -50,7 +50,7 @@ def disturbing_functionals(field, *, radius, normal_gravity, tilt, potential_off
 
     Parameters
     ----------
-    field : HarmonicField
+    field : HarmonicField or SelectedHarmonicField
         Disturbing potential :math:`T` in m²/s² and its outward, spherical
         north and east gradient components in m/s² or equivalent units.
         Supply physical components along unit vectors at the same points.
@@ -133,10 +133,13 @@ def disturbing_functionals(field, *, radius, normal_gravity, tilt, potential_off
     >>> float(result.spherical_anomaly.magnitude)
     -1e-06
     """
-    if not isinstance(field, HarmonicField):
+    if not isinstance(field, (HarmonicField, SelectedHarmonicField)):
         raise TypeError(
             "Supply a HarmonicField with the disturbing potential and gradient"
         )
+
+    if any(value is None for value in field[:4]):
+        raise ValueError("The disturbing field requires both potential and vector")
 
     potential = _component(field.potential, _POT)
     outward = _component(field.outward, _ACCEL)

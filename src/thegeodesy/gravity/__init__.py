@@ -1,8 +1,14 @@
 """Normal gravity, mass attraction and exterior harmonic fields."""
 
 from ._attraction import slab_attraction, spherical_cap_attraction
+from ._comparison import GravityComparison
 from ._functionals import DisturbingFunctionals, disturbing_functionals
-from ._harmonics import HarmonicField, harmonic_field, radial_factors
+from ._harmonics import (
+    HarmonicField,
+    SelectedHarmonicField,
+    harmonic_field,
+    radial_factors,
+)
 from ._height import normal_gravity, vertical_gradient
 from ._level import GRS80, GSK2011, PZ90, WGS84, LevelEllipsoid
 from ._normal import (
@@ -32,6 +38,7 @@ __all__ = [
     "PZ90",
     "WGS84",
     "DisturbingFunctionals",
+    "GravityComparison",
     "GravityObservables",
     "HarmonicEvaluation",
     "HarmonicField",
@@ -40,6 +47,7 @@ __all__ = [
     "NormalField",
     "PrismField",
     "RadialGravity",
+    "SelectedHarmonicField",
     "ShellMass",
     "TidalField",
     "centrifugal",

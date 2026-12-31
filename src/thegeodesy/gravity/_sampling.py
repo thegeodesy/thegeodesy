@@ -13,7 +13,7 @@ from thegeodesy.fields import (
     VectorSamples,
 )
 
-from ._harmonics import HarmonicField, harmonic_field
+from ._harmonics import HarmonicField, SelectedHarmonicField, harmonic_field
 from ._normal import _ACCEL, _latitude, _values
 from ._observations import harmonic_observables
 from ._tensor import spherical_frame
@@ -31,24 +31,31 @@ class HarmonicEvaluation:
     longitude: u.Quantity
     radius: u.Quantity
     omega: u.Quantity | None
-    field: HarmonicField
+    field: HarmonicField | SelectedHarmonicField
 
     @property
     def cartesian(self):
         """Body-fixed acceleration in m/s² with x, y, z on the final axis."""
+        if self.field.outward is None:
+            raise ValueError("Vector was not requested")
         frame = spherical_frame(self.latitude, self.longitude)
-        local = np.stack([v.m_as(_ACCEL) for v in self.field[1:]], axis=-1)
+        components = (self.field.outward, self.field.north, self.field.east)
+        local = np.stack([v.m_as(_ACCEL) for v in components], axis=-1)
         # Rows are outward, north and east, a left-handed triad.
         return np.einsum("...ji,...j->...i", frame, local) * _ACCEL
 
     @property
     def latitude_derivative(self):
         """Potential derivative along the meridian in m²/s² per radian."""
+        if self.field.north is None:
+            raise ValueError("Vector was not requested")
         return self.radius * self.field.north / u.rad
 
     @property
     def longitude_derivative(self):
         """Potential derivative in m²/s² per radian, zero on the axis."""
+        if self.field.east is None:
+            raise ValueError("Vector was not requested")
         phi = self.latitude.m_as(u.rad)
         cos = np.where(abs(phi) == np.pi / 2, 0.0, np.cos(phi))
         return self.radius * self.field.east * cos / u.rad
@@ -64,6 +71,7 @@ def evaluate_harmonics(
     reference_radius,
     omega=None,
     block_size=64,
+    quantities=None,
 ):
     """Evaluate a nominal exterior series on broadcast coordinates.
 
@@ -85,6 +93,9 @@ def evaluate_harmonics(
         potential and acceleration when supplied.
     block_size : int, optional
         Maximum sites per synthesis block, default 64.
+    quantities : sequence of str, optional
+        Select quantities as for `harmonic_field`. Vector projections require
+        the vector to be requested.
 
     Returns
     -------
@@ -118,6 +129,7 @@ def evaluate_harmonics(
         reference_radius=reference_radius,
         omega=omega,
         block_size=block_size,
+        quantities=quantities,
     )
     return HarmonicEvaluation(*angles, omega, field)
 

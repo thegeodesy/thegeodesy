@@ -6,7 +6,7 @@ import numpy as np
 from scipy.fft import rfft
 from scipy.special import roots_legendre
 
-from ._coefficients import Harmonics, _degree, _real, harmonic_size
+from ._coefficients import Harmonics, _check_input, _degree, _real, harmonic_size
 from ._legendre import _band, _latitudes, _rows
 from ._longitude import longitude_count, longitude_synthesis
 from ._synthesis import AngularField, _blocks, _sites
@@ -64,7 +64,26 @@ def _strips(phi, block_size):
         yield slice(first, first + int(block_size))
 
 
-def grid_synthesis(field, latitude, longitude, *, block_size=64):
+def _weighted_orders(p, c, s, weight):
+    """Avoid losing a representable term when scaling its basis value."""
+    with np.errstate(over="raise", under="raise"):
+        try:
+            weighted = p * weight
+        except FloatingPointError:
+            # Combine exponents only after all three mantissas are multiplied.
+            pm, pe = np.frexp(p)
+            wm, we = np.frexp(weight)
+
+            def component(values):
+                m, e = np.frexp(values)
+                with np.errstate(under="ignore"):
+                    return np.ldexp(pm * wm * m, pe + we + e)
+
+            return component(c) - 1j * component(s)
+    return weighted * (c - 1j * s)
+
+
+def grid_synthesis(field, latitude, longitude, *, degree_weights=None, block_size=64):
     """Evaluate a band-limited field on complete, regular longitude circles.
 
     Parameters
@@ -75,27 +94,52 @@ def grid_synthesis(field, latitude, longitude, *, block_size=64):
         Vectors of geocentric latitude and east longitude in radians.
         Rows may repeat. Longitudes follow :func:`longitude_count` and
         must resolve the highest order in both quadratures.
+    degree_weights : array_like, optional
+        Finite multipliers for degrees 0 to L. Supply shape (L+1,) or
+        (latitude.size, L+1) for independent multipliers per ring.
+        Defaults to unity.
     block_size : int, optional
         Maximum simultaneous latitude rows, default 64.
 
     Returns
     -------
     numpy.ndarray
-        Field values in coefficient units, with latitude along rows
-        and longitude along columns. No integration weights are applied.
+        Field values in coefficient units times degree weights, with latitude
+        along rows and longitude along columns. No integration weights are
+        applied.
+
+    Examples
+    --------
+    >>> from thegeodesy.numerics import Harmonics, grid_synthesis
+    >>> grid_synthesis(Harmonics([2], [0]), [0, 1], [0],
+    ...                degree_weights=[[1], [3]]).tolist()
+    [[2.0], [6.0]]
     """
     if not isinstance(field, Harmonics):
         raise TypeError("Expected Harmonics")
     phi, lam, _ = _grid(field.degree, latitude, longitude, block_size)
+    weights = None
+    if degree_weights is not None:
+        _check_input(degree_weights)
+        weights = np.asarray(degree_weights)
+        if weights.shape not in {(field.degree + 1,), (phi.size, field.degree + 1)}:
+            raise ValueError("Expected degree weights for all rings or one per ring")
+        if weights.ndim == 1:
+            weights = _real(weights)
     result = np.empty((phi.size, lam.size))
     for part in _strips(phi, block_size):
         orders = np.zeros((phi[part].size, field.degree + 1), dtype=complex)
+        w = weights
+        if w is not None and w.ndim == 2:
+            w = _real(w[part])
         offset = 0
         for n, p, _, _ in _rows(field.degree, phi[part], gradient=False):
             end = offset + n + 1
-            orders[:, : n + 1] += p * (
-                field.cosine[offset:end] - 1j * field.sine[offset:end]
-            )
+            c, s = field.cosine[offset:end], field.sine[offset:end]
+            if w is None:
+                orders[:, : n + 1] += p * (c - 1j * s)
+            else:
+                orders[:, : n + 1] += _weighted_orders(p, c, s, w[..., n, None])
             offset = end
         orders[:, 1:] *= 0.5
         result[part] = longitude_synthesis(orders, lam)
@@ -110,7 +154,7 @@ def _samples(data, shape):
 
 
 def grid_adjoint(values, degree, latitude, longitude, *, block_size=64):
-    """Apply the Euclidean transpose of :func:`grid_synthesis`.
+    """Apply the Euclidean transpose of unweighted :func:`grid_synthesis`.
 
     Supply real samples in latitude rows and longitude columns, target
     degree and grid arguments as for synthesis. Return :class:`Harmonics`
