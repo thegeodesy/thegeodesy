@@ -154,7 +154,7 @@ def _endpoint_zonal(n, distance, sign):
     return np.sqrt(2 * n + 1) * total * (sign if n % 2 else 1)
 
 
-def _scaled_sum(a, ae, b, be):
+def _scaled_sum(a, ae, b, be, *, scaled=False):
     """Add two scaled terms, normalising products before exponent alignment."""
     a, shift = np.frexp(a)
     ae = ae + shift
@@ -162,10 +162,14 @@ def _scaled_sum(a, ae, b, be):
     be = be + shift
     common = np.where(a == 0, be, np.where(b == 0, ae, np.maximum(ae, be)))
     with np.errstate(under="ignore"):
-        return np.ldexp(np.ldexp(a, ae - common) + np.ldexp(b, be - common), common)
+        combined = np.ldexp(a, ae - common) + np.ldexp(b, be - common)
+        if scaled:
+            value, shift = np.frexp(combined)
+            return value, common + shift
+        return np.ldexp(combined, common)
 
 
-def _scaled_north(n, p, exponent):
+def _scaled_north(n, p, exponent, *, scaled=False):
     left, right = np.zeros_like(p), np.zeros_like(p)
     le, re = np.zeros_like(exponent), np.zeros_like(exponent)
     if n:
@@ -176,10 +180,10 @@ def _scaled_north(n, p, exponent):
         le[..., :-1] = exponent[..., 1:]
         right[..., 1:] = -factor * p[..., :-1]
         re[..., 1:] = exponent[..., :-1]
-    return _scaled_sum(left, le, right, re)
+    return _scaled_sum(left, le, right, re, scaled=scaled)
 
 
-def _scaled_east(n, previous, exponent):
+def _scaled_east(n, previous, exponent, *, scaled=False):
     shape = (*previous.shape[:-1], n + 1)
     left, right = np.zeros(shape), np.zeros(shape)
     le, re = np.zeros(shape, dtype=np.int64), np.zeros(shape, dtype=np.int64)
@@ -193,10 +197,10 @@ def _scaled_east(n, previous, exponent):
         k = n - m[:-2]
         right[..., 1:-2] = factor * np.sqrt(k * (k - 1)) * previous[..., 2:]
         re[..., 1:-2] = exponent[..., 2:]
-    return _scaled_sum(left, le, right, re)
+    return _scaled_sum(left, le, right, re, scaled=scaled)
 
 
-def _extended_rows(degree, latitude, *, gradient):
+def _extended_rows(degree, latitude, *, gradient, scaled=False):
     """Experimental streamed rows with a binary exponent per site and order.
 
     Keep the public degree guard and fixed-scale lower-degree path intact.
@@ -265,16 +269,17 @@ def _extended_rows(degree, latitude, *, gradient):
                     )
                 previous, previous_exponent = last, le
                 last, le = work, exponent
-                current = np.ldexp(work, exponent)
+                if not scaled:
+                    current = np.ldexp(work, exponent)
             if gradient:
                 yield (
                     n,
-                    current,
-                    _scaled_north(n, last, le),
-                    _scaled_east(n, previous, previous_exponent),
+                    (last, le) if scaled else current,
+                    _scaled_north(n, last, le, scaled=scaled),
+                    _scaled_east(n, previous, previous_exponent, scaled=scaled),
                 )
             else:
-                yield n, current, None, None
+                yield n, (last, le) if scaled else current, None, None
 
 
 def associated_legendre(degree, latitude):

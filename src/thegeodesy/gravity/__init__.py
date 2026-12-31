@@ -27,7 +27,9 @@ from ._observations import (
 from ._prism import PrismField, prism_field
 from ._sampling import (
     HarmonicEvaluation,
+    HarmonicRingEvaluation,
     HarmonicSamples,
+    evaluate_harmonic_rings,
     evaluate_harmonics,
     sample_harmonics,
 )
@@ -48,6 +50,7 @@ __all__ = [
     "GravityObservables",
     "HarmonicEvaluation",
     "HarmonicField",
+    "HarmonicRingEvaluation",
     "HarmonicSamples",
     "LevelEllipsoid",
     "NormalField",
@@ -61,6 +64,7 @@ __all__ = [
     "clairaut_gravity",
     "degree_two_tide",
     "disturbing_functionals",
+    "evaluate_harmonic_rings",
     "evaluate_harmonics",
     "finite_deflection",
     "harmonic_field",
