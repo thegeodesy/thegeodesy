@@ -161,3 +161,221 @@ def surface_load_response(h_prime, k_prime, *, frame, density, gravitational_con
         elastic = direct * (2 * (degree + 1) * k - 4 * h)
 
     return SurfaceLoadResponse(degree, frame, direct / u.s**2, elastic / u.s**2)
+
+
+def _spectral_load(
+    field,
+    *,
+    radius,
+    mean_density,
+    density,
+    k_prime,
+    frame,
+    normalisation,
+    degree_zero,
+    degree_one,
+    inverse,
+):
+    from thegeodesy.numerics import Harmonics
+
+    if not isinstance(field, Harmonics):
+        raise TypeError("Supply canonical packed Harmonics")
+    if not isinstance(normalisation, str) or normalisation != "4pi":
+        raise ValueError(
+            "Harmonics uses 4pi normalisation without Condon-Shortley phase"
+        )
+    if not isinstance(frame, str) or not frame or frame.strip() != frame:
+        raise ValueError("Supply the reference frame of the load Love numbers")
+    for policy in (degree_zero, degree_one):
+        if not isinstance(policy, str) or policy not in ("include", "exclude"):
+            raise ValueError("Declare each low-degree policy as include or exclude")
+    k = _response_factors(k_prime)
+    if k.ndim != 1 or k.size < field.degree + 1:
+        raise ValueError("Load Love numbers do not cover the coefficient degree")
+    a = _load_constant("radius", radius, u.m)
+    rho = _load_constant("density", density, u.kg / u.m**3)
+    mean = _load_constant("mean_density", mean_density, u.kg / u.m**3)
+    c, s = np.empty_like(field.cosine), np.empty_like(field.sine)
+    start = 0
+    with np.errstate(all="raise"):
+        factor = (
+            (3 * (rho / mean) / a)
+            * (1 + k[: field.degree + 1])
+            / (2 * np.arange(field.degree + 1) + 1)
+        )
+        for n, f in enumerate(factor):
+            end = start + n + 1
+            excluded = (n == 0 and degree_zero == "exclude") or (
+                n == 1 and degree_one == "exclude"
+            )
+            if excluded:
+                if np.any(field.cosine[start:end]) or np.any(field.sine[start:end]):
+                    raise ValueError("Excluded degree must have zero coefficients")
+                c[start:end] = s[start:end] = 0.0
+            elif inverse:
+                if f == 0:
+                    raise ValueError(f"Noninvertible load response at degree {n}")
+                c[start:end] = field.cosine[start:end] / f
+                s[start:end] = field.sine[start:end] / f
+            else:
+                c[start:end] = field.cosine[start:end] * f
+                s[start:end] = field.sine[start:end] * f
+            start = end
+    return Harmonics(c, s)
+
+
+def surface_load_coefficients(
+    height,
+    *,
+    radius,
+    mean_density,
+    density,
+    k_prime,
+    frame,
+    normalisation,
+    degree_zero,
+    degree_one,
+):
+    r"""Map matched-sphere load height coefficients to potential coefficients.
+
+    Parameters
+    ----------
+    height : Harmonics
+        Real fully normalised height coefficients, numerical metres.
+    radius : pint.Quantity
+        Positive matched load and gravity expansion radius.
+    mean_density, density : pint.Quantity
+        Positive mean body and load densities in mass per volume.
+    k_prime : array_like or pint.Quantity
+        Finite dimensionless potential load Love numbers indexed by degree,
+        covering every represented degree.
+    frame : str
+        Declared frame of the supplied load Love numbers.
+    normalisation : {'4pi'}
+        Explicit matching normalisation without Condon-Shortley phase.
+    degree_zero, degree_one : {'include', 'exclude'}
+        Explicit separate policies. An excluded represented degree must
+        have zero coefficients. Included degrees use supplied numbers.
+
+    Returns
+    -------
+    Harmonics
+        Dimensionless exterior potential coefficients in GM/r convention.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For invalid units, conventions, low-degree policies, nonzero excluded
+        degrees or insufficient coverage of the load Love numbers.
+    FloatingPointError
+        If the calculation overflows or underflows.
+
+    Notes
+    -----
+    A thin spherical sheet has potential coefficient per height
+    :math:`4\pi G\rho a/(2n+1)` on the surface. Divide by GM/a and
+    multiply by :math:`1+k'_n`, where GM = 4 pi G mean_density a³/3.
+    Unlike :func:`surface_load_response`, this is a potential coefficient,
+    not an acceleration at the sheet and not a displacement correction.
+    No reference-frame transformation, density selection or low-degree
+    restoration is performed. An exactly zero response maps to zero
+    but is not invertible.
+
+    Examples
+    --------
+    >>> from thegeodesy.numerics import Harmonics
+    >>> p = surface_load_coefficients(Harmonics([2], [0]), radius=2*u.m,
+    ...     mean_density=3*u.kg/u.m**3, density=1*u.kg/u.m**3, k_prime=[0],
+    ...     frame="test", normalisation="4pi", degree_zero="include",
+    ...     degree_one="exclude")
+    >>> p.cosine.tolist()
+    [1.0]
+    """
+    return _spectral_load(
+        height,
+        radius=radius,
+        mean_density=mean_density,
+        density=density,
+        k_prime=k_prime,
+        frame=frame,
+        normalisation=normalisation,
+        degree_zero=degree_zero,
+        degree_one=degree_one,
+        inverse=False,
+    )
+
+
+def inverse_surface_load_coefficients(
+    coefficients,
+    *,
+    radius,
+    mean_density,
+    density,
+    k_prime,
+    frame,
+    normalisation,
+    degree_zero,
+    degree_one,
+):
+    r"""Recover matched-sphere load height in metres from potential coefficients.
+
+    Parameters
+    ----------
+    coefficients : Harmonics
+        Dimensionless exterior potential coefficients in GM/r convention.
+    radius : pint.Quantity
+        Positive matched load and gravity expansion radius.
+    mean_density, density : pint.Quantity
+        Positive mean body and load densities in mass per volume.
+    k_prime : array_like or pint.Quantity
+        Finite dimensionless potential load Love numbers indexed by degree,
+        covering every represented degree.
+    frame : str
+        Declared frame of the supplied load Love numbers.
+    normalisation : {'4pi'}
+        Explicit matching normalisation without Condon-Shortley phase.
+    degree_zero, degree_one : {'include', 'exclude'}
+        Separate policies. Each excluded degree must have zero coefficients.
+
+    Returns
+    -------
+    Harmonics
+        Real fully normalised load height coefficients in numerical metres.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For invalid parameters as in `surface_load_coefficients` or a zero
+        response at an included degree, even for a zero coefficient.
+    FloatingPointError
+        If the calculation overflows or underflows.
+
+    Notes
+    -----
+    Invert :func:`surface_load_coefficients` by multiplying each included
+    degree by :math:`a\bar{\rho}(2n+1)/[3\rho(1+k'_n)]`, where
+    :math:`a` is the radius and :math:`\bar{\rho}` and :math:`\rho`
+    are the mean body and load densities.
+
+    Examples
+    --------
+    >>> from thegeodesy.numerics import Harmonics
+    >>> h = inverse_surface_load_coefficients(Harmonics([1], [0]), radius=2*u.m,
+    ...     mean_density=3*u.kg/u.m**3, density=1*u.kg/u.m**3, k_prime=[0],
+    ...     frame="test", normalisation="4pi", degree_zero="include",
+    ...     degree_one="exclude")
+    >>> h.cosine.tolist()
+    [2.0]
+    """
+    return _spectral_load(
+        coefficients,
+        radius=radius,
+        mean_density=mean_density,
+        density=density,
+        k_prime=k_prime,
+        frame=frame,
+        normalisation=normalisation,
+        degree_zero=degree_zero,
+        degree_one=degree_one,
+        inverse=True,
+    )
