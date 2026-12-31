@@ -13,6 +13,7 @@ from thegeodesy.numerics._synthesis import _degree_sums, _longitude_factors
 
 from ._level import _GM, _RATE
 from ._normal import _ACCEL, _POT, _latitude, _values
+from ._scaled_weights import _coefficient_bits, _needs_scaled_weights, _physical_sums
 
 
 class HarmonicField(NamedTuple):
@@ -55,7 +56,7 @@ class SelectedHarmonicField(NamedTuple):
         return np.hypot(self.outward, np.hypot(self.north, self.east))
 
 
-def _selected(coefficients, phi, lam, r, mass, a, rate, block_size, quantities):
+def _selected(coefficients, phi, lam, r, mass, a, rate, block_size, quantities, scaled):
     allowed = {"potential", "vector", "radial_second"}
     if isinstance(quantities, str):
         raise ValueError("Supply a sequence of requested quantities")
@@ -80,6 +81,23 @@ def _selected(coefficients, phi, lam, r, mass, a, rate, block_size, quantities):
     n = np.arange(coefficients.degree + 1) + 1
     with np.errstate(over="raise", invalid="raise", under="ignore"):
         for part, lat, lon, distance in _points(phi, lam, r, block_size):
+            if scaled:
+                values = _physical_sums(
+                    coefficients, lat, lon, distance, mass, a, active
+                )
+                cos = np.where(abs(lat) == np.pi / 2, 0.0, np.cos(lat))
+                frequency = rate * cos
+                if potential or vector:
+                    speed = frequency * distance
+                if potential:
+                    output[0][part] = values[0] + 0.5 * speed * speed
+                if vector:
+                    output[1][part] = values[1] + frequency * speed
+                    output[2][part] = values[2] - speed * (rate * np.sin(lat))
+                    output[3][part] = values[3]
+                if radial:
+                    output[4][part] = values[4] + frequency**2
+                continue
             weights = _powers(coefficients.degree, a, distance)
             # One degree recurrence per block, even for all three quantities.
             cosine, sine = _longitude_factors(lon[:, None], n - 1)
@@ -234,7 +252,11 @@ def harmonic_field(
     potential :math:`\omega^2 r^2 \cos^2\phi/2` contributes
     :math:`\omega^2 \cos^2\phi` to the second derivative. Evaluation below
     the reference radius continues the finite expansion without testing
-    physical convergence. See Barthelmes (2013), STR09/02, revised,
+    physical convergence. High-degree paired evaluations and extreme radial
+    scales combine binary exponents with coefficients and differentiated
+    physical weights before restoring the result. The ordinary low-degree
+    path is unchanged. Exponent alignment does not eliminate cancellation
+    error. See Barthelmes (2013), STR09/02, revised,
     https://icgem.gfz.de/docs/str-0902-revised.pdf.
 
     Examples
@@ -256,11 +278,28 @@ def harmonic_field(
     """
     mass, a, rate = _parameters(coefficients, gm, reference_radius, omega, block_size)
     phi, lam, r = _coordinates(latitude, longitude, radius)
-    if quantities is not None:
-        return _selected(
-            coefficients, phi, lam, r, mass, a, rate, block_size, quantities
-        )
     degree = coefficients.degree
+    bits = _coefficient_bits(coefficients)
+    # If squaring the rate can overflow or become subnormal, project
+    # onto the equatorial plane before forming centrifugal products.
+    scaled = (rate != 0 and not 2.0**-511 <= rate < 2.0**512) or any(
+        _needs_scaled_weights(
+            degree,
+            a,
+            distance,
+            mass,
+            latitude=lat,
+            longitude=lon,
+            coefficient_bits=bits,
+        )
+        for _, lat, lon, distance in _points(phi, lam, r, 65536)
+    )
+    if quantities is not None or scaled:
+        requested = ("potential", "vector") if quantities is None else quantities
+        selected = _selected(
+            coefficients, phi, lam, r, mass, a, rate, block_size, requested, scaled
+        )
+        return HarmonicField(*selected[:4]) if quantities is None else selected
     factors = -(np.arange(degree + 1) + 1)
     output = np.empty((4, r.size))
 
