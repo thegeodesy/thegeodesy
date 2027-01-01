@@ -41,16 +41,17 @@ def _basis(n, m, phi):
         return float(b)
 
 
-@pytest.mark.parametrize("n", [2190, 2191, 2250])
+@pytest.mark.parametrize("n", [2190, 2191, 2250, 2251, 3660])
 def test_scalar(n):
     c = np.zeros((n + 1) * (n + 2) // 2)
     s = c.copy()
+    centre = 1346 if n == 3660 else 828
     modes = [
         (0, 0, 1.0, 0.0),
         (n, 0, 1e-4, 0.0),
-        (n, 827, 2e-4, 1e-4),
-        (n, 828, -3e-4, 2e-4),
-        (n, 829, 2e-4, -1e-4),
+        (n, centre - 1, 2e-4, 1e-4),
+        (n, centre, -3e-4, 2e-4),
+        (n, centre + 1, 2e-4, -1e-4),
         (n, n, 1e-4, -1e-4),
     ]
     for k, m, v, w in modes:
@@ -70,8 +71,8 @@ def test_scalar(n):
             -pi / 2,
             pi / 2 - 1e-7,
             -pi / 2 + 1e-7,
-            acos(828 / n),
-            -acos(828 / n),
+            acos(centre / n),
+            -acos(centre / n),
         ]
     )
     lam = np.linspace(0.13, 2.0, len(phi))
@@ -102,14 +103,15 @@ def test_scalar(n):
 
 
 def test_boundary():
-    n = 2251
+    n = 3661
     c = np.zeros((n + 1) * (n + 2) // 2)
-    with pytest.raises(ValueError, match="2250"):
-        synthesis(Harmonics(c, c), 0.0, 0.0, extended_degree=True)
+    # Reject the degree before attempting to convert either site array.
+    with pytest.raises(ValueError, match="3660"):
+        synthesis(Harmonics(c, c), object(), object(), extended_degree=True)
 
 
-def test_opposite_zonal_terms_at_the_poles():
-    n = 2250
+@pytest.mark.parametrize("n", [2250, 3660])
+def test_opposite_zonal_terms_at_the_poles(n):
     c = np.zeros((n + 1) * (n + 2) // 2)
     c[0] = -np.sqrt(2 * n + 1)
     c[-n - 1] = 1.0
@@ -123,3 +125,20 @@ def test_explicit_opt_in():
     field = Harmonics([1], [0])
     with pytest.raises(TypeError, match="extended_degree"):
         synthesis(field, 0, 0, extended_degree=1)
+
+
+def test_representable_sectorial_product():
+    n = 3660
+    latitude = 0.65
+    c = np.zeros((n + 1) * (n + 2) // 2)
+    c[-1] = 1e280
+    with localcontext() as ctx:
+        ctx.prec = 75
+        normal = D(2 * (2 * n + 1) * factorial(2 * n)).sqrt() / D(factorial(n))
+        expected = float(normal * (D(cos(latitude)) / 2) ** n * D(c[-1]))
+
+    value = synthesis(Harmonics(c, np.zeros_like(c)), latitude, 0, extended_degree=True)
+
+    # Allow accumulated round-off in 3660 diagonal recurrence steps.
+    assert expected > 0
+    assert value == pytest.approx(expected, rel=2e-12, abs=0)

@@ -5,7 +5,14 @@ from typing import NamedTuple
 import numpy as np
 
 from ._coefficients import Harmonics, _check_input, _degree, _real
-from ._legendre import _band, _latitudes, _rows, _scalar_band
+from ._legendre import (
+    _band,
+    _extended_rows,
+    _latitudes,
+    _rows,
+    _scalar_band,
+    _scaled_sum,
+)
 
 
 class AngularField(NamedTuple):
@@ -92,7 +99,29 @@ def _degree_sums(field, lat, cos, sin, gradient, *, extended_degree=False):
     return totals
 
 
+def _extended_values(field, lat, cos, sin):
+    """Keep a separate exponent per order until after coefficient scaling."""
+    totals = np.empty((lat.size, field.degree + 1))
+    start = 0
+    for n, (p, exponent), _, _ in _extended_rows(
+        field.degree, lat, gradient=False, scaled=True
+    ):
+        stop = start + n + 1
+        # A sectorial basis value alone can round to zero even when
+        # its product with a finite coefficient is representable.
+        c, ce = np.frexp(field.cosine[start:stop])
+        s, se = np.frexp(field.sine[start:stop])
+        a, ae = np.frexp(cos[:, : n + 1])
+        b, be = np.frexp(sin[:, : n + 1])
+        phase, shift = _scaled_sum(c * a, ce + ae, s * b, se + be, scaled=True)
+        totals[:, n] = np.sum(np.ldexp(p * phase, exponent + shift), axis=1)
+        start = stop
+    return totals.sum(axis=-1)
+
+
 def _series(field, lat, cos, sin, weights, gradient, *, extended_degree=False):
+    if extended_degree and field.degree > 2250:
+        return _extended_values(field, lat, cos, sin)
     totals = _degree_sums(
         field, lat, cos, sin, gradient, extended_degree=extended_degree
     )
@@ -133,7 +162,7 @@ def synthesis(
         grow linearly in degree per site in the block.
     extended_degree : bool, optional
         Explicitly opt in to value-only unweighted paired angular synthesis
-        through degree 2250. Default False retains degree 2190. Not available
+        through degree 3660. Default False retains degree 2190. Not available
         for derivatives or weighted fields.
 
     Returns
@@ -148,7 +177,10 @@ def synthesis(
     -----
     Sum :math:`w_n P_{nm}(\sin\phi)(C_{nm}\cos m\lambda+
     S_{nm}\sin m\lambda)` over degrees and orders. See
-    :func:`associated_legendre` for the angular factors.
+    :func:`associated_legendre` for the angular factors. Above degree
+    2250, each order carries its own binary exponent until multiplication
+    by the coefficients. This preserves small terms near the poles.
+    Degree and order sums still use binary64 precision.
 
     Examples
     --------
