@@ -120,7 +120,7 @@ def _extended_values(field, lat, cos, sin):
 
 
 def _series(field, lat, cos, sin, weights, gradient, *, extended_degree=False):
-    if extended_degree and field.degree > 2250:
+    if extended_degree:
         return _extended_values(field, lat, cos, sin)
     totals = _degree_sums(
         field, lat, cos, sin, gradient, extended_degree=extended_degree
@@ -177,9 +177,11 @@ def synthesis(
     -----
     Sum :math:`w_n P_{nm}(\sin\phi)(C_{nm}\cos m\lambda+
     S_{nm}\sin m\lambda)` over degrees and orders. See
-    :func:`associated_legendre` for the angular factors. Above degree
-    2250, each order carries its own binary exponent until multiplication
-    by the coefficients. This preserves small terms near the poles.
+    :func:`associated_legendre` for the angular factors. With the opt-in
+    calculation, each order carries its own binary exponent until
+    multiplication by the coefficients, including below degree 2251.
+    This preserves small terms near the poles and matches the scaling
+    of the opt-in scalar adjoint.
     Degree and order sums still use binary64 precision.
 
     Examples

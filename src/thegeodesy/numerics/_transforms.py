@@ -6,13 +6,14 @@ import numpy as np
 from scipy.special import roots_legendre
 
 from ._coefficients import Harmonics, _check_input, _degree, _real, harmonic_size
-from ._legendre import _band, _latitudes, _rows
+from ._legendre import _band, _latitudes, _rows, _scalar_band
 from ._longitude import (
     _longitude_projections,
     _sampling_count,
     longitude_count,
     longitude_synthesis,
 )
+from ._scalar_adjoint import _scalar_adjoint
 from ._synthesis import AngularField, _blocks, _sites
 
 
@@ -325,7 +326,14 @@ def analysis_adjoint(field, latitude, longitude, *, block_size=64):
 
 
 def synthesis_adjoint(
-    values, degree, latitude, longitude, *, degree_weights=None, block_size=64
+    values,
+    degree,
+    latitude,
+    longitude,
+    *,
+    degree_weights=None,
+    block_size=64,
+    extended_degree=False,
 ):
     """Apply the Euclidean transpose of :func:`synthesis` at paired sites.
 
@@ -335,10 +343,64 @@ def synthesis_adjoint(
     The output :class:`Harmonics` sums the contributions of all sites
     and channels, including repeated sites, with no area weighting.
     Inputs are numerical magnitudes in mutually consistent units.
+
+    Parameters
+    ----------
+    values : array_like or AngularField
+        Real unmasked paired samples. AngularField contains value, north
+        and east derivative samples.
+    degree : int
+        Maximum output degree, from 0 to 2190 by default.
+    latitude, longitude : array_like
+        Geocentric latitude and east longitude in radians, as for synthesis.
+    degree_weights : array_like, optional
+        The same degree multipliers as in synthesis, if any.
+    block_size : int, optional
+        Positive maximum number of simultaneous sites, default 64.
+    extended_degree : bool, optional
+        Explicitly opt in to the unweighted scalar transpose through
+        degree 3660. Default False retains the 2190 limit. Degree
+        multipliers and AngularField inputs are not supported in this mode.
+
+    Returns
+    -------
+    Harmonics
+        Coefficient responses in sample units times the supplied multipliers,
+        with the derivative samples expressed in compatible units.
+        Order-zero sine responses are exactly zero.
+
+    Raises
+    ------
+    TypeError, ValueError
+        For invalid shapes, flags, coordinates or unsupported modes or degrees.
+    FloatingPointError
+        If an extended scalar response overflows during evaluation.
+
+    Notes
+    -----
+    The extended transpose streams binary-scaled angular rows, combining
+    the sample and longitude factors before restoring the exponent. The
+    site and block sums use ordinary binary64 precision. An unrepresentable
+    intermediate term or sum raises FloatingPointError. The summation
+    cannot recover from overflow. No physical or grid limits are changed.
+
+    Examples
+    --------
+    >>> synthesis_adjoint([2., -1.], 0, [0., 0.], 0.,
+    ...                   extended_degree=True).cosine.tolist()
+    [1.0]
     """
-    degree = _band(degree)
-    phi, lam = _sites(latitude, longitude)
+    if type(extended_degree) is not bool:
+        raise TypeError("Expected a boolean extended_degree flag")
     gradient = isinstance(values, AngularField)
+    if extended_degree and (gradient or degree_weights is not None):
+        raise ValueError("Extended degree requires unweighted scalar adjoint")
+    degree = (_scalar_band if extended_degree else _band)(degree)
+    phi, lam = _sites(latitude, longitude)
+    if extended_degree:
+        return _scalar_adjoint(
+            _samples(values, phi.shape), degree, phi, lam, block_size
+        )
     inputs = values if gradient else (values,)
     channels = [_samples(x, phi.shape) for x in inputs]
     c, s = np.zeros((2, harmonic_size(degree)))
