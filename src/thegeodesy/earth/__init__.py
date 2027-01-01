@@ -1,5 +1,6 @@
 """Earth models and physical responses."""
 
+from ._admittance import expand_admittance
 from ._atmosphere import (
     ReferencePressure,
     reference_pressure,
@@ -24,6 +25,7 @@ __all__ = [
     "SurfaceLoadResponse",
     "TideCorrections",
     "TideResponse",
+    "expand_admittance",
     "inverse_surface_load_coefficients",
     "love_shida",
     "permanent_tide",

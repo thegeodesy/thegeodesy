@@ -52,7 +52,7 @@ def _date(value):
     return array.astype(float, copy=False)
 
 
-def _angles(ut1, tt):
+def _elements(ut1, tt):
     # ASTRO5 mean elements in degrees per Julian century from J2000 TT.
     t = (tt - 51544.5) / 36525
     moon = 218.3164477 + t * (
@@ -68,6 +68,13 @@ def _angles(ut1, tt):
     # for the diurnal and semidiurnal families. Retain the sine offsets.
     rotation = 360 * (ut1 % 1)
     lunar_time = rotation - elongation % 360
+    solar_perigee = 282.94 + 1.7192 * t
+    return lunar_time, moon, perigee, elongation, node, solar_perigee
+
+
+def _angles(ut1, tt):
+    lunar_time, moon, perigee, elongation, node, _ = _elements(ut1, tt)
+    rotation = 360 * (ut1 % 1)
     month = (moon - perigee) % 360
     moon = moon % 360
     sun = (moon - elongation % 360) % 360
@@ -185,4 +192,54 @@ def fes_arguments(ut1_mjd, tt_mjd, *, waves):
         np.deg2rad(np.where(reduced == 360, 0, reduced)),
         np.stack(phase, axis=-1),
         np.stack(factor, axis=-1),
+    )
+
+
+def tidal_arguments(ut1_mjd, tt_mjd):
+    """Compute the six Greenwich arguments for explicit tidal lines.
+
+    Parameters
+    ----------
+    ut1_mjd, tt_mjd : array_like
+        Modified Julian Dates in days for the same instants on UT1 and TT,
+        with matching shapes. Use unmasked double precision dates within
+        two Julian centuries of J2000. Resolve UTC and Earth orientation
+        before calling.
+
+    Returns
+    -------
+    ndarray
+        Angles in radians with a final axis of length six. The order is
+        mean lunar time, mean longitudes of Moon and Sun, lunar perigee,
+        **negative** ascending lunar node and solar perigee. Angles are
+        equivalent modulo a turn. No constant phase offsets are included.
+
+    Notes
+    -----
+    Use the ASTRO5 elements of `fes_arguments` and the solar perigee
+    approximation 282.94 + 1.7192 T degrees for Julian centuries T from
+    J2000 TT. The negative node follows the HW95 convention (Hartmann
+    and Wenzel, 1995, doi:10.1029/95GL03324). Multiply these arguments
+    by the integer line multipliers before forming complex exponentials.
+    Explicit satellites already represent nodal modulation. Avoid a
+    second FES modulation. Unwrap angles before estimating rates across
+    a wrap, using sufficiently closely spaced samples.
+
+    Examples
+    --------
+    >>> from thegeodesy.celestial import tidal_arguments
+    >>> import numpy as np
+    >>> angles = tidal_arguments(51544.4993, 51544.5)
+    >>> float(np.rad2deg(angles[4]).round(5))
+    -125.04452
+    """
+    ut1, tt = _date(ut1_mjd), _date(tt_mjd)
+    if ut1.shape != tt.shape:
+        raise ValueError("UT1 and TT must have matching shapes")
+    tau, moon, perigee, elongation, node, solar_perigee = _elements(ut1, tt)
+    sun = (moon % 360 - elongation % 360) % 360
+    return np.deg2rad(
+        np.stack(
+            (tau, moon % 360, sun, perigee % 360, -(node % 360), solar_perigee), axis=-1
+        )
     )
