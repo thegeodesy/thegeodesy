@@ -5,7 +5,7 @@ from typing import NamedTuple
 import numpy as np
 
 from ._coefficients import Harmonics, _check_input, _degree, _real
-from ._legendre import _band, _latitudes, _rows
+from ._legendre import _band, _latitudes, _rows, _scalar_band
 
 
 class AngularField(NamedTuple):
@@ -40,11 +40,11 @@ def _longitude_factors(lam, order=1):
     return cosine, sine
 
 
-def _blocks(degree, phi, lam, weights, block_size):
+def _blocks(degree, phi, lam, weights, block_size, *, extended_degree=False):
     block_size = _degree(block_size)
     if not block_size:
         raise ValueError("Block size must be positive")
-    m = np.arange(_band(degree) + 1)
+    m = np.arange((_scalar_band(degree) if extended_degree else _band(degree)) + 1)
     if weights is not None:
         _check_input(weights)
         weights = np.asarray(weights)
@@ -72,12 +72,14 @@ def _blocks(degree, phi, lam, weights, block_size):
         )
 
 
-def _degree_sums(field, lat, cos, sin, gradient):
+def _degree_sums(field, lat, cos, sin, gradient, *, extended_degree=False):
     # Retain degree sums for pairwise reduction, never a site-by-coefficient
     # matrix. The final axis is contiguous even for a one-site block.
     totals = np.empty((3 if gradient else 1, lat.size, field.degree + 1))
     start = 0
-    for n, p, d, e in _rows(field.degree, lat, gradient=gradient):
+    for n, p, d, e in _rows(
+        field.degree, lat, gradient=gradient, extended_degree=extended_degree
+    ):
         stop = start + n + 1
         c, s = field.cosine[start:stop], field.sine[start:stop]
         a, b = cos[:, : n + 1], sin[:, : n + 1]
@@ -90,15 +92,24 @@ def _degree_sums(field, lat, cos, sin, gradient):
     return totals
 
 
-def _series(field, lat, cos, sin, weights, gradient):
-    totals = _degree_sums(field, lat, cos, sin, gradient)
+def _series(field, lat, cos, sin, weights, gradient, *, extended_degree=False):
+    totals = _degree_sums(
+        field, lat, cos, sin, gradient, extended_degree=extended_degree
+    )
     if weights is not None:
         totals *= weights
     return totals.sum(axis=-1)
 
 
 def synthesis(
-    field, latitude, longitude, *, degree_weights=None, gradient=False, block_size=64
+    field,
+    latitude,
+    longitude,
+    *,
+    degree_weights=None,
+    gradient=False,
+    block_size=64,
+    extended_degree=False,
 ):
     r"""Evaluate a real spherical harmonic series at ordered, paired sites.
 
@@ -106,7 +117,7 @@ def synthesis(
     ----------
     field : Harmonics
         Fully normalised coefficients without Condon-Shortley phase,
-        through degree 2190.
+        through degree 2190 by default.
     latitude, longitude : array_like
         Geocentric latitude in [-pi/2, pi/2] and east longitude in
         radians. Supply matching non-empty shapes or a scalar coordinate.
@@ -120,6 +131,10 @@ def synthesis(
     block_size : int, optional
         Positive maximum simultaneous sites, default 64. Working arrays
         grow linearly in degree per site in the block.
+    extended_degree : bool, optional
+        Explicitly opt in to value-only unweighted paired angular synthesis
+        through degree 2250. Default False retains degree 2190. Not available
+        for derivatives or weighted fields.
 
     Returns
     -------
@@ -144,13 +159,31 @@ def synthesis(
     """
     if not isinstance(field, Harmonics) or not isinstance(gradient, bool):
         raise TypeError("Expected Harmonics and a boolean gradient flag")
+    if type(extended_degree) is not bool:
+        raise TypeError("Expected a boolean extended_degree flag")
+    if extended_degree and (gradient or degree_weights is not None):
+        raise ValueError("Extended degree requires unweighted value-only synthesis")
+    (_scalar_band if extended_degree else _band)(field.degree)
     phi, lam = _sites(latitude, longitude)
     out = np.empty((3 if gradient else 1, phi.size))
     with np.errstate(over="raise", invalid="raise", under="ignore"):
         for part, lat, cos, sin, weights in _blocks(
-            field.degree, phi, lam, degree_weights, block_size
+            field.degree,
+            phi,
+            lam,
+            degree_weights,
+            block_size,
+            extended_degree=extended_degree,
         ):
-            out[:, part] = _series(field, lat, cos, sin, weights, gradient)
+            out[:, part] = _series(
+                field,
+                lat,
+                cos,
+                sin,
+                weights,
+                gradient,
+                extended_degree=extended_degree,
+            )
     if gradient:
         return AngularField(*(v.reshape(phi.shape) for v in out))
     return out[0].reshape(phi.shape)
