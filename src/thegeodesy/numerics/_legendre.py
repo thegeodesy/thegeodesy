@@ -91,14 +91,16 @@ def _band(degree):
 
 def _scalar_band(degree):
     degree = _degree(degree)
-    if degree > 2250:
-        raise ValueError("Opt-in scalar synthesis supports degrees 0 to 2250")
+    if degree > 3660:
+        raise ValueError("Opt-in scalar synthesis supports degrees 0 to 3660")
     return degree
 
 
 def _rows(degree, latitude, *, gradient, extended_degree=False):
     """Stream degree rows, retaining only the last two scaled rows."""
     degree = _scalar_band(degree) if extended_degree and not gradient else _band(degree)
+    if degree > 2250:
+        raise ValueError("Fixed-scale rows support degrees 0 to 2250")
     sine = np.sin(latitude)[..., None]
     cosine = np.where(abs(latitude) == np.pi / 2, 0.0, np.cos(latitude))
     axis = cosine < 1e-7
@@ -208,9 +210,9 @@ def _scaled_east(n, previous, exponent, *, scaled=False):
 
 
 def _extended_rows(degree, latitude, *, gradient, scaled=False):
-    """Experimental streamed rows with a binary exponent per site and order.
+    """Streamed rows with a binary exponent per site and order.
 
-    Keep the public degree guard and fixed-scale lower-degree path intact.
+    The caller chooses the applicable degree limit.
     Each order carries two mantissas sharing an exponent. Near an axis
     the second state is a first difference, elsewhere the previous value.
     Derivative terms align adjacent-order exponents before summation;
