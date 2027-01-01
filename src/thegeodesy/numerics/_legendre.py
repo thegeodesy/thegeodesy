@@ -89,16 +89,23 @@ def _band(degree):
     return degree
 
 
-def _rows(degree, latitude, *, gradient):
+def _scalar_band(degree):
+    degree = _degree(degree)
+    if degree > 2250:
+        raise ValueError("Opt-in scalar synthesis supports degrees 0 to 2250")
+    return degree
+
+
+def _rows(degree, latitude, *, gradient, extended_degree=False):
     """Stream degree rows, retaining only the last two scaled rows."""
-    degree = _band(degree)
+    degree = _scalar_band(degree) if extended_degree and not gradient else _band(degree)
     sine = np.sin(latitude)[..., None]
     cosine = np.where(abs(latitude) == np.pi / 2, 0.0, np.cos(latitude))
     axis = cosine < 1e-7
     if np.any(axis):
         # At these latitudes the sine may already round to unity.
-        # Taylor expand P_n about the nearer endpoint. Through n=2190
-        # the neglected quadratic term is below 4e-17 relative.
+        # Taylor expand P_n about the nearer endpoint. Through n=2250
+        # the neglected quadratic term is below 5e-17 relative.
         distance = cosine**2 / (1 + abs(sine[..., 0]))
         sign = np.sign(sine[..., 0])
     else:
