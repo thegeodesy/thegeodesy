@@ -6,6 +6,7 @@ from ._atmosphere import (
     ussa76_density,
     ussa76_pressure,
 )
+from ._constituents import synthesise_constituents
 from ._loading import (
     LoadCoefficientResponses,
     SurfaceLoadResponse,
@@ -30,6 +31,7 @@ __all__ = [
     "surface_load_coefficient_responses",
     "surface_load_coefficients",
     "surface_load_response",
+    "synthesise_constituents",
     "tide_c20",
     "tide_corrections",
     "tide_response",
