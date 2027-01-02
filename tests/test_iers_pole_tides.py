@@ -1,4 +1,4 @@
-"""Published TN 36 pole tides. Offline tests use synthetic station data."""
+"""Offline pole tide tests for the published and revised IERS reference poles."""
 
 import gzip
 from hashlib import sha256
@@ -18,6 +18,11 @@ from thegeodesy.referencing import EarthOrientation, Epoch, Interval
 
 _J2000 = Epoch(2451545, scale="tt")
 _XY = (0.155974 * u.arcsec, 0.546346 * u.arcsec)
+# Each absolute pair produces m1 = +0.1, m2 = -0.2 arcseconds at J2000.
+_WOBBLE_CASES = [
+    {},
+    dict(pole_model="secular-2018", pole=(155 * u.mas, 520.5 * u.mas)),
+]
 _COEFFICIENTS = np.array([0.2 + 0.3j, -0.05 + 0.1j, 0.02 - 0.07j])
 # Roundoff of rotations and independent scale calculations at cm amplitudes.
 _METRES = dict(atol=1e-16, rtol=0, equal_nan=False)
@@ -86,11 +91,68 @@ def test_adjacent_nanoseconds_at_both_joins(scale):
     assert_array_equal(tide.extrapolated, [False, False, True])
 
 
-def test_solid_xyz_from_cartesian_potential():
+def test_secular_pole_coordinates_and_fit_years():
+    # Decimal evaluation of Eq. (21) at J1900, J2000, J2010, J2018 and J2026.
+    epochs = Epoch(2451545, np.array([-100, 0, 10, 18, 26]) * 365.25, scale="tt")
+    x = np.array([-112.7, 55, 71.77, 85.186, 98.602]) * u.mas
+    y = np.array([-25.5, 320.5, 355.1, 382.78, 410.46]) * u.mas
+    for function in (iers2010_solid_pole_tide, iers2010_ocean_pole_tide):
+        result = _at(function, epochs=epochs, pole=(x, y), pole_model="secular-2018")
+        # Four rounding units at the largest coordinate, including unit conversion.
+        assert_allclose(
+            result.reference_pole.m_as(u.mas),
+            np.column_stack((x.magnitude, y.magnitude)),
+            atol=2e-13,
+            rtol=0,
+        )
+        assert_array_equal(result.extrapolated, [False, False, False, True, True])
+        assert_allclose(_local(result), 0, **_METRES)
+
+
+@pytest.mark.parametrize(
+    "jd,scale",
+    [
+        (2415020, "tt"),
+        (2415020, "tai"),
+        (2458119.5, "tt"),
+        (2458119.5, "tai"),
+        (2458119.5, "utc"),
+    ],
+)
+def test_secular_fit_limits_at_nanosecond_resolution(jd, scale):
+    times = (Epoch(jd, scale="tt") + Interval([-1, 0, 1])).to_scale(scale)
+    tide = _at(epochs=times, pole=(np.zeros(3) * u.rad,) * 2, pole_model="secular-2018")
+    expected = [True, False, False] if jd == 2415020 else [False, True, True]
+    assert_array_equal(tide.extrapolated, expected)
+
+
+@pytest.mark.parametrize(
+    "function", [iers2010_solid_pole_tide, iers2010_ocean_pole_tide]
+)
+def test_reference_choice_preserves_default_and_observations(function):
+    default = _at(function)
+    revised = _at(function, pole_model="secular-2018")
+    explicit = _at(function, pole_model="mean-2010")
+
+    assert default.pole_model == explicit.pole_model == "mean-2010"
+    assert default.edition == explicit.edition == PoleTideDisplacement.edition
+    assert revised.pole_model == "secular-2018"
+    assert "2018-02-01" in revised.edition
+    for value in (default, revised, explicit):
+        assert isinstance(value, PoleTideDisplacement)
+        assert value.mean_pole is value.reference_pole
+        assert_array_equal(value.polar_motion.magnitude, default.polar_motion.magnitude)
+    assert_array_equal(default.xyz.magnitude, explicit.xyz.magnitude)
+    assert_array_equal(_at(function).xyz.magnitude, default.xyz.magnitude)
+    assert_allclose(revised.wobble.m_as(u.mas), [100.974, -225.846], atol=2e-13, rtol=0)
+
+
+@pytest.mark.parametrize("options", _WOBBLE_CASES)
+def test_solid_xyz_from_cartesian_potential(options):
     # For unit station vector p, z=p[2], w=(m1,m2,0), let f=z*(p.w).
     # Eq. 7.22 gives -66 f radially and -9 times its surface gradient
     # tangentially in mm. This avoids colatitude and local rotations.
-    tide = _at()
+    tide = _at(**options)
     assert isinstance(tide, PoleTideDisplacement)
     assert tide.coefficients is None and tide.pole is None
     assert_allclose(tide.wobble.m_as(u.arcsec), [0.1, -0.2], atol=1e-16, rtol=0)
@@ -102,9 +164,9 @@ def test_solid_xyz_from_cartesian_potential():
     assert_allclose(tide.radial.m_as(u.m), -0.066 * f, **_METRES)
 
     # Check positive north and east signs separately.
-    equator = _at(latitude=0 * u.rad, longitude=90 * u.deg)
+    equator = _at(latitude=0 * u.rad, longitude=90 * u.deg, **options)
     assert_allclose(_local(equator), [0, 0.0018, 0], **_METRES)
-    meridian = _at(latitude=30 * u.deg, longitude=0 * u.deg)
+    meridian = _at(latitude=30 * u.deg, longitude=0 * u.deg, **options)
     assert_allclose(meridian.east.m_as(u.m), 0.0009, **_METRES)
 
 
@@ -118,8 +180,11 @@ def test_solid_at_poles_is_independent_of_meridian_in_xyz(sign):
         )
 
 
-def test_ocean_independent_complex_product_and_rotation():
-    tide = _at(iers2010_ocean_pole_tide, latitude=0 * u.deg, longitude=-90 * u.deg)
+@pytest.mark.parametrize("options", _WOBBLE_CASES)
+def test_ocean_independent_complex_product_and_rotation(options):
+    tide = _at(
+        iers2010_ocean_pole_tide, latitude=0 * u.deg, longitude=-90 * u.deg, **options
+    )
     # K in m/rad from decimal evaluation of Tables 1.1-2 and Eq. 7.29.
     # Test both quadratures. The older example uses a different K.
     scale = 5340.428562229680 * np.pi / 648000
@@ -146,13 +211,13 @@ def test_motion_relative_to_mean(function):
     )
 
 
-def _orientation(component="pole"):
+def _orientation(component="pole", start=57753):
     flags = ["B"] * 3
     table = IERSTable(
         "IERS B",
         "synthetic",
         "0" * 64,
-        [57753, 57754, 57755],
+        [start, start + 1, start + 2],
         [0.05, 0.09, 0.11],
         [0.32, 0.36, 0.33],
         [-0.4, 0.6, 0.6],
@@ -165,7 +230,8 @@ def _orientation(component="pole"):
 @pytest.mark.parametrize(
     "function", [iers2010_solid_pole_tide, iers2010_ocean_pole_tide]
 )
-def test_interpolated_series_including_leap_second(function):
+@pytest.mark.parametrize("model", ["mean-2010", "secular-2018"])
+def test_interpolated_series_including_leap_second(function, model):
     # The last second of 2016 lies 86400/86401 through the UTC day.
     times = Epoch.from_iso(
         [
@@ -175,7 +241,7 @@ def test_interpolated_series_including_leap_second(function):
         scale="utc",
     )
     grid = _orientation()
-    result = _at(function, epochs=times.to_scale("tt"), pole=grid)
+    result = _at(function, epochs=times.to_scale("tt"), pole=grid, pole_model=model)
     assert result.pole is grid
     assert result.xyz.shape == (2, 3, 3)
     leap = [0.09 - 0.04 / 86401, 0.36 - 0.04 / 86401]
@@ -184,8 +250,39 @@ def test_interpolated_series_including_leap_second(function):
     )
     assert_allclose(result.polar_motion.m_as(u.arcsec), pairs, atol=2e-16, rtol=0)
     for i in np.ndindex(times.shape):
-        point = _at(function, epochs=times[i], pole=tuple(pairs[i] * u.arcsec))
+        point = _at(
+            function, epochs=times[i], pole=tuple(pairs[i] * u.arcsec), pole_model=model
+        )
         assert_allclose(result.xyz[i].m_as(u.m), point.xyz.m_as(u.m), **_METRES)
+
+
+@pytest.mark.parametrize("scale", ["tai", "tt"])
+@pytest.mark.parametrize(
+    "function", [iers2010_solid_pole_tide, iers2010_ocean_pole_tide]
+)
+def test_fractional_utc_step_at_grid_endpoints(function, scale):
+    # A positive 0.1 s step coincides with a nonzero UTC rate on 1 November 1963.
+    midnight = Epoch.from_mjd(38334, scale="utc").to_scale(scale)
+    before = _orientation(start=38332)
+    after = _orientation(start=38334)
+    args = dict(pole_model="secular-2018")
+    previous = midnight + Interval(-1)
+    following = midnight + Interval([0, 1])
+
+    _at(function, epochs=previous, pole=before, **args)
+    with pytest.raises(ValueError, match="coverage"):
+        _at(function, epochs=previous, pole=after, **args)
+    result = _at(function, epochs=following, pole=after, **args)
+    assert_array_equal(result.polar_motion[0].m_as(u.arcsec), [0.05, 0.32])
+    for epoch in (following[0], following[1]):
+        with pytest.raises(ValueError, match="coverage"):
+            _at(function, epochs=epoch, pole=before, **args)
+
+    # A directly supplied civil label still belongs to its own UTC day.
+    last = Epoch(2438334, 0.5 - 1e-9 / 86400, scale="utc")
+    _at(function, epochs=last, pole=before, **args)
+    with pytest.raises(ValueError, match="coverage"):
+        _at(function, epochs=last, pole=after, **args)
 
 
 @pytest.fixture(scope="module")
@@ -209,7 +306,8 @@ def synthetic_grid(tmp_path_factory):
     return SyntheticGrid(path)
 
 
-def test_ocean_grid_seam_and_axis_order(synthetic_grid):
+@pytest.mark.parametrize("model", ["mean-2010", "secular-2018"])
+def test_ocean_grid_seam_and_axis_order(synthetic_grid, model):
     grid = synthetic_grid
     assert grid.coefficients.shape == (360, 720, 3)
     assert not grid.coefficients.flags.writeable
@@ -222,6 +320,7 @@ def test_ocean_grid_seam_and_axis_order(synthetic_grid):
             latitude=-89.5 * u.deg,
             longitude=lon * u.deg,
             coefficients=grid,
+            pole_model=model,
         )
         assert result.grid_sha256 == grid.source_sha256
         assert_array_equal(result.coefficients, unit * (3 * (2 + 5) + (1 + 3)) / 8)
@@ -244,6 +343,9 @@ def test_grid_latitude_limit(synthetic_grid, value):
 @pytest.mark.parametrize(
     "replacement, message",
     [
+        ({"pole_model": None}, "pole_model"),
+        ({"pole_model": "2018"}, "pole_model"),
+        ({"pole_model": np.array(["mean-2010"])}, "pole_model"),
         ({"already_applied": True}, "already_applied"),
         ({"already_applied": 0}, "already_applied"),
         ({"pole": _orientation("ut1")}, "quality"),

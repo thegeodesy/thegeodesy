@@ -1,16 +1,20 @@
-"""Pole tide displacements under the published IERS Conventions (2010)."""
+"""IERS pole tide displacements with the 2010 mean or 2018 secular pole."""
 
-from dataclasses import dataclass
-from typing import ClassVar
+from dataclasses import dataclass, field
+from typing import ClassVar, Literal
 
 import numpy as np
 
 from thegeodesy import u
-from thegeodesy.conventions import _tn36
+from thegeodesy.conventions import _pole2018, _tn36
 from thegeodesy.data import OceanPoleGrid
 from thegeodesy.gravity import spherical_frame
 from thegeodesy.gravity._normal import _values
 from thegeodesy.referencing import EarthOrientation, Epoch
+
+_PoleModel = Literal["mean-2010", "secular-2018"]
+# Clock conversions can displace an exact boundary by less than 0.08 ns.
+_CLOCK_TOL = 4 * np.finfo(float).eps
 
 # Eq. 7.29. Hp and K in metres per radian of polar motion.
 _HP = np.sqrt(8 * np.pi / 15) * _tn36.OMEGA**2 * _tn36.RADIUS**4 / _tn36.GM_EARTH
@@ -38,13 +42,18 @@ class PoleTideDisplacement:
         Geocentric latitude and east longitude in degrees in the ITRS.
     epochs : Epoch
         Original instants and time scale.
-    polar_motion, mean_pole, wobble : pint.Quantity
-        Absolute IERS (xp, yp), conventional reference (xbar, ybar) and
+    pole_model : {'mean-2010', 'secular-2018'}
+        Selected reference for the polar motion.
+    polar_motion, reference_pole, wobble : pint.Quantity
+        Absolute IERS (xp, yp), selected reference (xr, yr) and
         (m1, m2) in arcseconds. The last axis holds each pair. Positive
         yp points towards 90 degrees west and positive m2 towards 90 east.
+    mean_pole : pint.Quantity
+        Original name for the selected reference, including the secular
+        pole when requested. Use ``reference_pole`` for either model.
     extrapolated : numpy.ndarray
-        Boolean flags for dates after Julian epoch 2010.0, where the
-        conventional mean pole is extrapolated.
+        Boolean flags after J2010.0 for the mean pole, or outside the
+        fitted years [J1900.0, J2018.0) for the secular pole.
     pole : EarthOrientation or None
         Source of interpolated coordinates, or None for supplied values.
     coefficients : numpy.ndarray or None
@@ -70,6 +79,12 @@ class PoleTideDisplacement:
     pole: EarthOrientation | None
     coefficients: np.ndarray | None
     grid_sha256: str | None
+    pole_model: _PoleModel = field(init=False, default="mean-2010")
+
+    @property
+    def reference_pole(self) -> u.Quantity:
+        """Selected reference coordinates (xr, yr) in arcseconds."""
+        return self.mean_pole
 
     @property
     def xyz(self) -> u.Quantity:
@@ -82,13 +97,32 @@ class PoleTideDisplacement:
             return (local @ basis) * u.m
 
 
-def _mean_pole(epochs):
+@dataclass(frozen=True, slots=True, eq=False)
+class _SecularDisplacement(PoleTideDisplacement):
+    """Keep the working revision distinct from the published class label."""
+
+    edition: ClassVar[str] = "IERS working revision 2018-02-01, Chapter 7, Eq. (21)"
+    pole_model: _PoleModel = field(init=False, default="secular-2018")
+
+
+def _secular_pole(tt):
+    """Evaluate Eq. (21) in mas, using Julian years from J2000.0 TT."""
+    years = ((tt.jd1 - 2451545.0) + tt.jd2) / 365.25
+    x = _pole2018.X[0] + _pole2018.X[1] * years
+    y = _pole2018.Y[0] + _pole2018.Y[1] * years
+
+    # The source quotes observation years 1900 through 2017. Interpret
+    # these as whole Julian years for the flag, without clipping the line.
+    start = (tt.jd1 - 2415020.0) + tt.jd2
+    end = (tt.jd1 - 2458120.0) + (tt.jd2 + 0.5)
+    outside = (start < -_CLOCK_TOL) | (end >= -_CLOCK_TOL)
+    return np.stack((x, y), axis=-1) * 1e-3, np.asarray(outside)
+
+
+def _mean_pole(tt):
     """Evaluate Table 7.7 at the TT Julian epoch (footnote 9)."""
-    tt = epochs.to_scale("tt")
     # Test the boundaries on split dates before rounding to decimal years.
-    # Allow less than 0.08 ns of roundoff on changing the clock scale.
-    tol = 4 * np.finfo(float).eps
-    if np.any((tt.jd1 - 2442779.0) + tt.jd2 < -tol):
+    if np.any((tt.jd1 - 2442779.0) + tt.jd2 < -_CLOCK_TOL):
         raise ValueError("The IERS 2010 mean pole starts at Julian epoch 1976.0")
     offset = (tt.jd1 - 2455198.0) + (tt.jd2 + 0.5)
     years = ((tt.jd1 - 2451545.0) + tt.jd2) / 365.25
@@ -101,18 +135,42 @@ def _mean_pole(epochs):
         )
 
     mean = np.where(
-        (offset >= -tol)[..., None],
+        (offset >= -_CLOCK_TOL)[..., None],
         evaluate(_tn36.MEAN_POLE_LINEAR),
         evaluate(_tn36.MEAN_POLE_CUBIC),
     )
-    return mean * 1e-3, np.asarray(offset > tol)
+    return mean * 1e-3, np.asarray(offset > _CLOCK_TOL)
+
+
+def _pole_utc(epochs):
+    """Choose the UTC interpolation interval at historical clock steps."""
+    utc = epochs.to_scale("utc")
+    if epochs.scale == "utc":
+        return utc
+
+    # Before 1972, a positive fractional step combined with clock drift
+    # can map the first nanoseconds of the new day back into the old day
+    # in ERFA. Check the next midnight on the original continuous scale.
+    near = (utc.jd1 < 2441318) & (utc.jd2 > 0.5 - 1 / 86400)
+    if not np.any(near):
+        return utc
+
+    midnight = Epoch(utc.jd1[near] + 1, -0.5, scale="utc").to_scale(epochs.scale)
+    offset = (epochs.jd1[near] - midnight.jd1) + (epochs.jd2[near] - midnight.jd2)
+    # Only the overlapping nanoseconds need correction. The rate change
+    # over this interval is smaller than one ulp of the day fraction.
+    second = utc.jd2.copy()
+    second[near] = np.where(
+        offset >= -_CLOCK_TOL, 0.5 + np.maximum(offset, 0), second[near]
+    )
+    return Epoch(utc.jd1, second, scale="utc", history=utc.history)
 
 
 def _motion(epochs, pole):
     if isinstance(pole, EarthOrientation):
         if pole.component != "pole":
             raise ValueError("Select a grid using polar motion quality flags")
-        x, y = pole.pole(epochs.to_scale("utc"))
+        x, y = pole.pole(_pole_utc(epochs))
     elif isinstance(pole, tuple) and len(pole) == 2:
         x, y = (_values(angle, u.arcsec) for angle in pole)
     else:
@@ -183,11 +241,19 @@ def _ocean(wobble, coefficients, scale):
     )
 
 
-def _predict(latitude, longitude, epochs, pole, already_applied, coefficients=None):
+def _predict(
+    latitude, longitude, epochs, pole, already_applied, pole_model, coefficients=None
+):
     if already_applied is not False:
         raise ValueError("Confirm already_applied=False for the chosen pole tide")
     if not isinstance(epochs, Epoch) or not epochs.jd1.size:
         raise ValueError("Supply non-empty Epoch values")
+
+    if not isinstance(pole_model, str) or pole_model not in (
+        "mean-2010",
+        "secular-2018",
+    ):
+        raise ValueError("Select pole_model='mean-2010' or 'secular-2018'")
 
     with np.errstate(over="raise", invalid="raise"):
         lat = _values(latitude, u.deg)
@@ -203,9 +269,16 @@ def _predict(latitude, longitude, epochs, pole, already_applied, coefficients=No
         lat = np.clip(lat, -limit, limit)
         lon = lon % 360
         latitude, longitude = lat * u.deg, lon * u.deg
-        mean, extrapolated = _mean_pole(epochs)
+
+        tt = epochs.to_scale("tt")
+        if pole_model == "secular-2018":
+            reference, extrapolated = _secular_pole(tt)
+            result = _SecularDisplacement
+        else:
+            reference, extrapolated = _mean_pole(tt)
+            result = PoleTideDisplacement
         motion = _motion(epochs, pole)
-        wobble = (motion - mean) * (1, -1)
+        wobble = (motion - reference) * (1, -1)
 
         digest = None
         if coefficients is None:
@@ -214,13 +287,13 @@ def _predict(latitude, longitude, epochs, pole, already_applied, coefficients=No
             coefficients, digest = _station_coefficients(coefficients, lat, lon)
             local = _ocean(wobble, coefficients, _K)
 
-    return PoleTideDisplacement(
+    return result(
         *(component * u.m for component in np.moveaxis(local, -1, 0)),
         latitude=latitude,
         longitude=longitude,
         epochs=epochs,
         polar_motion=motion * u.arcsec,
-        mean_pole=mean * u.arcsec,
+        mean_pole=reference * u.arcsec,
         wobble=wobble * u.arcsec,
         extrapolated=extrapolated,
         pole=pole if isinstance(pole, EarthOrientation) else None,
@@ -236,6 +309,7 @@ def iers2010_solid_pole_tide(
     *,
     pole: EarthOrientation | tuple[u.Quantity, u.Quantity],
     already_applied: bool,
+    pole_model: _PoleModel = "mean-2010",
 ) -> PoleTideDisplacement:
     r"""Predict the solid Earth pole tide at one terrestrial station.
 
@@ -246,8 +320,8 @@ def iers2010_solid_pole_tide(
         in angular units in the ITRS. At a pole longitude selects the
         local meridian.
     epochs : Epoch
-        One or more instants from Julian epoch 1976.0 TT. The mean pole
-        is extrapolated after 2010.0.
+        One or more instants. Reference poles use TT Julian epochs.
+        The published mean pole starts at J1976.0.
     pole : EarthOrientation or pair of pint.Quantity
         Grid selected with ``component="pole"`` or absolute IERS (xp, yp)
         angles, each matching the epoch shape. Positive xp points towards
@@ -255,6 +329,9 @@ def iers2010_solid_pole_tide(
         linear interpolation at UTC and needs both bracketing midnights.
     already_applied : bool
         Confirm with False that the solid Earth pole tide is absent.
+    pole_model : {'mean-2010', 'secular-2018'}, default 'mean-2010'
+        Published TN 36 mean pole or the secular pole of the 1 February
+        2018 working revision. Select the same model for both pole tides.
 
     Returns
     -------
@@ -266,19 +343,33 @@ def iers2010_solid_pole_tide(
     Raises
     ------
     TypeError, ValueError
-        For invalid angles, epochs, pole shape, grid coverage or history.
+        For invalid angles, epochs, pole shape, model, grid coverage or history.
     FloatingPointError
         If conversion or response arithmetic overflows.
 
     Notes
     -----
-    Use the published mean pole of Table 7.7 [1]_ at the TT Julian
+    By default use the published mean pole of Table 7.7 [1]_ at the TT Julian
     epoch, as permitted in footnote 9. Use its linear branch at 2010.0
     as in the 2010 option of IERS_CMP_2015 [2]_. The printed branches
     differ by 1 microarcsecond in y there. Evaluate in double precision.
-    The 2018 working revision uses a different secular pole.
+    Values after J2010.0 are marked as extrapolated.
 
-    With :math:`m_1=x_p-\bar x_p`, :math:`m_2=\bar y_p-y_p` in
+    For ``secular-2018``, Eq. (21) of [3]_ gives the reference in mas
+    for :math:`T` Julian years of 365.25 days since J2000.0 TT,
+
+    .. math::
+
+       x_r=55.0+1.677 T,\qquad y_r=320.5+3.460 T.
+
+    The fit used observations from 1900 through 2017. For the
+    extrapolation flag we interpret this as [J1900.0, J2018.0).
+    The line is evaluated unchanged outside that interval.
+    At pre-1972 fractional UTC steps, use the TT or TAI instant of
+    midnight to resolve a possible overlap in the UTC interpolation
+    intervals. Supplied UTC labels select their own civil day.
+
+    With :math:`m_1=x_p-x_r`, :math:`m_2=y_r-y_p` in
     arcseconds, define :math:`A=m_1\cos\lambda+m_2\sin\lambda`.
     The first-order centrifugal potential is proportional to
     :math:`-\sin(2\phi) A` at latitude :math:`\phi` and longitude
@@ -298,6 +389,9 @@ def iers2010_solid_pole_tide(
     .. [2] IERS Conventions Centre. Chapter 7, IERS_CMP_2015,
        revision of 16 June 2015, model 2010.
        https://iers-conventions.obspm.fr/conventions_versions.php
+    .. [3] IERS Conventions Centre (1 February 2018). Working Chapter 7,
+       section 7.1.4, Eqs. (21), (25) and (26).
+       https://iers-conventions.obspm.fr/content/chapter7/icc7.pdf
 
     Examples
     --------
@@ -312,8 +406,19 @@ def iers2010_solid_pole_tide(
     ...     already_applied=False)
     >>> round(float(tide.radial.m_as(u.mm)), 3)
     -3.3
+
+    Keep the observed angles fixed and change only the reference pole.
+
+    >>> secular = iers2010_solid_pole_tide(
+    ...     45 * u.deg, 0 * u.deg, Epoch(2451545, scale="tt"),
+    ...     pole=(0.155974 * u.arcsec, 0.346346 * u.arcsec),
+    ...     already_applied=False, pole_model="secular-2018")
+    >>> secular.reference_pole.m_as(u.mas).round(3).tolist()
+    [55.0, 320.5]
+    >>> round(float(secular.radial.m_as(u.mm)), 4)
+    -3.3321
     """
-    return _predict(latitude, longitude, epochs, pole, already_applied)
+    return _predict(latitude, longitude, epochs, pole, already_applied, pole_model)
 
 
 def iers2010_ocean_pole_tide(
@@ -324,6 +429,7 @@ def iers2010_ocean_pole_tide(
     pole: EarthOrientation | tuple[u.Quantity, u.Quantity],
     coefficients: OceanPoleGrid | np.ndarray,
     already_applied: bool,
+    pole_model: _PoleModel = "mean-2010",
 ) -> PoleTideDisplacement:
     r"""Predict displacement from ocean pole tide loading at one station.
 
@@ -333,8 +439,8 @@ def iers2010_ocean_pole_tide(
         Scalar geocentric latitude within ±90 degrees and east longitude
         in angular units in the ITRS. The grid covers ±89.75 degrees.
     epochs : Epoch
-        One or more instants from Julian epoch 1976.0 TT. The mean pole
-        is extrapolated after 2010.0.
+        One or more instants. Reference poles use TT Julian epochs.
+        The published mean pole starts at J1976.0.
     pole : EarthOrientation or pair of pint.Quantity
         Grid selected with ``component="pole"`` or absolute IERS (xp, yp)
         angles, each matching the epoch shape. Positive xp points towards
@@ -347,6 +453,9 @@ def iers2010_ocean_pole_tide(
         relative to the instantaneous centre of mass including the load.
     already_applied : bool
         Confirm with False that the ocean pole tide is absent.
+    pole_model : {'mean-2010', 'secular-2018'}, default 'mean-2010'
+        Published TN 36 mean pole or the secular pole of the 1 February
+        2018 working revision. Select the same model for both pole tides.
 
     Returns
     -------
@@ -358,14 +467,17 @@ def iers2010_ocean_pole_tide(
     Raises
     ------
     TypeError, ValueError
-        For invalid angles, epochs, pole shape, coverage, coefficients
+        For invalid angles, epochs, pole shape, model, coverage, coefficients
         or history.
     FloatingPointError
         If conversion or response arithmetic overflows.
 
     Notes
     -----
-    Use the same mean pole and wobble as :func:`iers2010_solid_pole_tide`.
+    The two models use the reference pole and extrapolation rules of
+    :func:`iers2010_solid_pole_tide`. The 2018 revision [3]_ changes the
+    reference in the wobble. The loading coefficients and scale remain
+    the same.
     Interpolate each complex coefficient U bilinearly in latitude and
     periodic longitude, without extrapolating beyond the outer parallels.
     This interpolation is an implementation choice.
@@ -389,6 +501,9 @@ def iers2010_ocean_pole_tide(
        https://www.iers.org/iers/en/publications/technicalnotes/tn36
     .. [2] IERS Conventions Centre (1 June 2015). Desai ocean pole
        tide test run. https://iers-conventions.obspm.fr/chapter7.php
+    .. [3] IERS Conventions Centre (1 February 2018). Working Chapter 7,
+       sections 7.1.4-5, Eqs. (21), (25) and (29).
+       https://iers-conventions.obspm.fr/content/chapter7/icc7.pdf
 
     Examples
     --------
@@ -404,7 +519,16 @@ def iers2010_ocean_pole_tide(
     ...     coefficients=np.array([0.1 + 0j, 0, 0]), already_applied=False)
     >>> round(float(load.radial.m_as(u.mm)), 4)
     0.1779
+
+    >>> secular = iers2010_ocean_pole_tide(
+    ...     load.latitude, load.longitude, load.epochs,
+    ...     pole=tuple(load.polar_motion), coefficients=load.coefficients,
+    ...     already_applied=False, pole_model="secular-2018")
+    >>> round(float(secular.radial.m_as(u.mm)), 4)
+    0.1794
     """
     if coefficients is None:
         raise ValueError("Supply ocean pole displacement coefficients")
-    return _predict(latitude, longitude, epochs, pole, already_applied, coefficients)
+    return _predict(
+        latitude, longitude, epochs, pole, already_applied, pole_model, coefficients
+    )
