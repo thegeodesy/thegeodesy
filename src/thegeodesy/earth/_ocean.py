@@ -30,6 +30,9 @@ _ANCHORS = {
     "MM": (0, 1, 0, -1, 0, 0),
     "SSA": (0, 0, 2, 0, 0, 0),
 }
+# In Table 7.5 order the negative heights of O1, P1 and Q1
+# turn +i into -i. For Mf, Mm and Ssa the two minus signs cancel.
+_TURNS = (0, 0, 0, 0, 1, -1, -1, -1, 0, 0, 0)
 _CODES = np.array([row[:6] for row in LINES])
 _HEIGHTS = np.array([row[6] for row in LINES]) * u.m
 _NAMES = tuple(str(row[:6]) for row in LINES)
@@ -110,12 +113,18 @@ class OceanLoadingDisplacement:
             return (local @ basis) * u.m
 
 
+def _ocean_translation(epochs, waves, coefficients):
+    """Crust origin relative to CM, TN 36 Eq. 7.17, eleven waves only."""
+    angles, _ = _loading_arguments(epochs)
+    phase = angles @ np.asarray(tuple(_ANCHORS.values())).T
+    phase += np.asarray(_TURNS) * (np.pi / 2)
+    pairs = coefficients[[waves.index(name) for name in _ANCHORS]]
+    return np.cos(phase) @ pairs[:, :, 0] + np.sin(phase) @ pairs[:, :, 1]
+
+
 def _expand(coefficients, frequencies):
     # The generic interpolator preserves anchor amplitudes. Fold the
     # potential sign into the anchor phase just as for the inferred lines.
-    # In Table 7.5 order the negative heights of O1, P1 and Q1
-    # turn +i into -i. For Mf, Mm and Ssa the two minus signs cancel.
-    turns = (0, 0, 0, 0, 1, -1, -1, -1, 0, 0, 0)
     return [
         expand_admittance(
             component * u.m,
@@ -124,7 +133,7 @@ def _expand(coefficients, frequencies):
             heights=_HEIGHTS,
             bands=_CODES[:, 0],
             anchors=tuple(map(str, _ANCHORS.values())),
-            offsets=turns,
+            offsets=_TURNS,
             rules=_RULES,
         )
         for component in coefficients
