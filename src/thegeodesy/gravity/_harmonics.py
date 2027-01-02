@@ -11,6 +11,7 @@ from thegeodesy.numerics._coefficients import _degree
 from thegeodesy.numerics._legendre import _band
 from thegeodesy.numerics._synthesis import _degree_sums, _longitude_factors
 
+from ._extended_field import _physical_band
 from ._level import _GM, _RATE
 from ._normal import _ACCEL, _POT, _latitude, _values
 from ._scaled_weights import _coefficient_bits, _needs_scaled_weights, _physical_sums
@@ -56,7 +57,8 @@ class SelectedHarmonicField(NamedTuple):
         return np.hypot(self.outward, np.hypot(self.north, self.east))
 
 
-def _selected(coefficients, phi, lam, r, mass, a, rate, block_size, quantities, scaled):
+def _quantity_names(quantities):
+    """Validate the supported physical quantities before allocating outputs."""
     allowed = {"potential", "vector", "radial_second"}
     if isinstance(quantities, str):
         raise ValueError("Supply a sequence of requested quantities")
@@ -73,6 +75,10 @@ def _selected(coefficients, phi, lam, r, mass, a, rate, block_size, quantities, 
         raise ValueError(
             "Choose distinct potential, vector or radial_second quantities"
         )
+    return requested
+
+
+def _selected(coefficients, phi, lam, r, mass, a, rate, block_size, requested, scaled):
     potential = "potential" in requested
     vector = "vector" in requested
     radial = "radial_second" in requested
@@ -175,10 +181,15 @@ def _coordinates(latitude, longitude, radius):
     return np.broadcast_arrays(phi, lam, r)
 
 
-def _parameters(coefficients, gm, reference_radius, omega, block_size):
+def _parameters(
+    coefficients, gm, reference_radius, omega, block_size, *, extended_degree=False
+):
     if not isinstance(coefficients, Harmonics):
         raise TypeError("Expected real harmonic coefficients")
-    _band(coefficients.degree)
+    if extended_degree:
+        _physical_band(coefficients.degree, omega)
+    else:
+        _band(coefficients.degree)
     if not _degree(block_size):
         raise ValueError("Block size must be positive")
     mass, a = _constant(gm, _GM), _constant(reference_radius, u.m)
@@ -207,13 +218,15 @@ def harmonic_field(
     omega=None,
     block_size=64,
     quantities=None,
+    extended_degree=False,
 ):
     r"""Evaluate an exterior gravitational potential and its gradient.
 
     Parameters
     ----------
     coefficients : thegeodesy.numerics.Harmonics
-        Dimensionless real coefficients through degree 2190. The monopole
+        Dimensionless real coefficients through degree 2190 by default
+        (3660 with the paired gravitational opt-in). The monopole
         is explicit. Use C00 = 1 for GM/r or zero for a residual series.
     latitude, longitude : pint.Quantity
         Geocentric latitude within [-90, 90] degrees and east longitude
@@ -234,6 +247,12 @@ def harmonic_field(
         Select any of 'potential', 'vector' and 'radial_second'. The
         second radial derivative holds the angles fixed. None preserves
         the original potential and vector result.
+    extended_degree : bool, optional
+        Explicit opt-in for paired gravitational fields through degree 3660.
+        Only the supported potential, three acceleration components and
+        second outward radial derivative are available. Omit omega,
+        even if its value would be zero. The default is False. The flag
+        does not extend grids, tensors, adjoints or other interfaces.
 
     Returns
     -------
@@ -256,7 +275,8 @@ def harmonic_field(
     scales combine binary exponents with coefficients and differentiated
     physical weights before restoring the result. The ordinary low-degree
     path is unchanged. Exponent alignment does not eliminate cancellation
-    error. See Barthelmes (2013), STR09/02, revised,
+    error. The opt-in always uses the scaled physical sums, even at
+    low degree. See Barthelmes (2013), STR09/02, revised,
     https://icgem.gfz.de/docs/str-0902-revised.pdf.
 
     Examples
@@ -275,7 +295,32 @@ def harmonic_field(
     3.125e-06
     >>> radial.potential is None
     True
+    >>> extended = harmonic_field(Harmonics([1],[0]), 0*u.deg, 0*u.deg,
+    ...     2*u.m, gm=4*u.m**3/u.s**2, reference_radius=2*u.m,
+    ...     quantities=("radial_second",), extended_degree=True)
+    >>> float(extended.radial_second.m_as(u.s**-2))
+    1.0
     """
+    if type(extended_degree) is not bool:
+        raise TypeError("Expected a boolean extended_degree flag")
+    if extended_degree:
+        # Only inspect options and scalars until the supported scope is known.
+        requested = _quantity_names(
+            ("potential", "vector") if quantities is None else quantities
+        )
+        mass, a, rate = _parameters(
+            coefficients,
+            gm,
+            reference_radius,
+            omega,
+            block_size,
+            extended_degree=True,
+        )
+        phi, lam, r = _coordinates(latitude, longitude, radius)
+        selected = _selected(
+            coefficients, phi, lam, r, mass, a, rate, block_size, requested, True
+        )
+        return HarmonicField(*selected[:4]) if quantities is None else selected
     mass, a, rate = _parameters(coefficients, gm, reference_radius, omega, block_size)
     phi, lam, r = _coordinates(latitude, longitude, radius)
     degree = coefficients.degree
@@ -295,7 +340,9 @@ def harmonic_field(
         for _, lat, lon, distance in _points(phi, lam, r, 65536)
     )
     if quantities is not None or scaled:
-        requested = ("potential", "vector") if quantities is None else quantities
+        requested = _quantity_names(
+            ("potential", "vector") if quantities is None else quantities
+        )
         selected = _selected(
             coefficients, phi, lam, r, mass, a, rate, block_size, requested, scaled
         )
