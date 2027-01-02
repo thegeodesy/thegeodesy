@@ -8,6 +8,7 @@ from ._atmosphere import (
     ussa76_pressure,
 )
 from ._constituents import synthesise_constituents
+from ._displacement import SolidEarthDisplacement, iers2010_displacement
 from ._loading import (
     LoadCoefficientResponses,
     SurfaceLoadResponse,
@@ -22,10 +23,12 @@ from ._tides import TideResponse, love_shida, tide_response
 __all__ = [
     "LoadCoefficientResponses",
     "ReferencePressure",
+    "SolidEarthDisplacement",
     "SurfaceLoadResponse",
     "TideCorrections",
     "TideResponse",
     "expand_admittance",
+    "iers2010_displacement",
     "inverse_surface_load_coefficients",
     "love_shida",
     "permanent_tide",
