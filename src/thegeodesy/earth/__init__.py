@@ -7,6 +7,7 @@ from ._atmosphere import (
     ussa76_density,
     ussa76_pressure,
 )
+from ._atmospheric_loading import AtmosphericLoading
 from ._constituents import synthesise_constituents
 from ._displacement import SolidEarthDisplacement, iers2010_displacement
 from ._loading import (
@@ -28,6 +29,7 @@ from ._station import StationDisplacement, iers2010_station_displacement
 from ._tides import TideResponse, love_shida, tide_response
 
 __all__ = [
+    "AtmosphericLoading",
     "LoadCoefficientResponses",
     "OceanLoadingDisplacement",
     "PoleTideDisplacement",

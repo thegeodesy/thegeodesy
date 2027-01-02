@@ -1,6 +1,6 @@
 """Station displacement, IERS Technical Note 36 (2010).
 
-Petit & Luzum (eds), Tables 1.1-2, 3.1, 7.3a,b and 7.7. Pin the printed
+Petit & Luzum (eds), Tables 1.1-2, 3.1, 7.3a,b, 7.6 and 7.7. Pin the printed
 tables separately from the working conventions in iers2010.
 https://iers-conventions.obspm.fr/conventions_versions.php
 """
@@ -52,3 +52,10 @@ EQUATORIAL_GRAVITY = 9.7803278
 OMEGA = 7.292115e-5
 SEA_DENSITY = 1025.0
 POLE_GAMMA = 0.6870 + 0.0036j
+
+# Table 7.6. Atmospheric translation in metres, XYZ by A1, B1, A2, B2.
+ATMOSPHERIC_TRANSLATION = (
+    (2.1188e-4, -7.6861e-4, 1.4472e-4, -1.7844e-4),
+    (-7.2766e-4, -2.3582e-4, -3.2691e-4, -1.5878e-4),
+    (-1.2176e-5, 3.2243e-5, -9.6271e-5, 1.6976e-5),
+)
