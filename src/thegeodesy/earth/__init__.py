@@ -17,11 +17,13 @@ from ._loading import (
     surface_load_coefficients,
     surface_load_response,
 )
+from ._ocean import OceanLoadingDisplacement, iers2010_ocean_loading
 from ._permanent import TideCorrections, permanent_tide, tide_c20, tide_corrections
 from ._tides import TideResponse, love_shida, tide_response
 
 __all__ = [
     "LoadCoefficientResponses",
+    "OceanLoadingDisplacement",
     "ReferencePressure",
     "SolidEarthDisplacement",
     "SurfaceLoadResponse",
@@ -29,6 +31,7 @@ __all__ = [
     "TideResponse",
     "expand_admittance",
     "iers2010_displacement",
+    "iers2010_ocean_loading",
     "inverse_surface_load_coefficients",
     "love_shida",
     "permanent_tide",
