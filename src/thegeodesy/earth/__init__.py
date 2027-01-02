@@ -19,11 +19,17 @@ from ._loading import (
 )
 from ._ocean import OceanLoadingDisplacement, iers2010_ocean_loading
 from ._permanent import TideCorrections, permanent_tide, tide_c20, tide_corrections
+from ._pole_tide import (
+    PoleTideDisplacement,
+    iers2010_ocean_pole_tide,
+    iers2010_solid_pole_tide,
+)
 from ._tides import TideResponse, love_shida, tide_response
 
 __all__ = [
     "LoadCoefficientResponses",
     "OceanLoadingDisplacement",
+    "PoleTideDisplacement",
     "ReferencePressure",
     "SolidEarthDisplacement",
     "SurfaceLoadResponse",
@@ -32,6 +38,8 @@ __all__ = [
     "expand_admittance",
     "iers2010_displacement",
     "iers2010_ocean_loading",
+    "iers2010_ocean_pole_tide",
+    "iers2010_solid_pole_tide",
     "inverse_surface_load_coefficients",
     "love_shida",
     "permanent_tide",
