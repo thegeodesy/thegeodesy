@@ -13,4 +13,5 @@ uv run pytest
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+The software is [MIT licensed](LICENSE). See the [IERS notice](LICENSE-IERS)
+for the numerical data used in ocean tidal loading.
