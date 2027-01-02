@@ -1,12 +1,17 @@
 """One tide-free marker with synthetic loading, polar motion and body positions."""
 
+import gzip
+from hashlib import sha256
+
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from thegeodesy import u
-from thegeodesy.data import IERSTable
+from thegeodesy.data import AtmosphericLoadingGrid, IERSTable
+from thegeodesy.data import _atmospheric_loading as grids
 from thegeodesy.earth import (
+    AtmosphericLoading,
     StationDisplacement,
     iers2010_displacement,
     iers2010_station_displacement,
@@ -277,3 +282,169 @@ def test_reject_out_of_range_loading_conversion(value):
             ocean_geocentre=False,
             ocean_cmc=np.full((11, 3, 2), value.magnitude) * value.units,
         )
+
+
+@pytest.fixture(scope="module")
+def air_grids(tmp_path_factory):
+    # Exercise the full text layouts and checksums without external data.
+    folder = tmp_path_factory.mktemp("atmosphere")
+    rp = [b"0 0" + b" 0" * 12 + b"\n"] * (361 * 181)
+    tu = [b"0 0" + b" 0" * 18 + b"\n"] * (180 * 360)
+    for i, j, factor in [(0, 0, 1), (0, 359, 2), (1, 0, 3), (1, 359, 5)]:
+        fields = " ".join(str(k * factor) for k in range(1, 13))
+        rp[181 * j + i] = f"{j} {90 - i} {fields}\n".encode()
+        fields = " ".join(str(k * factor) for k in range(1, 19))
+        tu[360 * i + j] = f"{89.5 - i} {0.5 + j} {fields}\n".encode()
+    # Disagree with the zero meridian in the redundant column.
+    rp[360 * 181] = b"360 90" + b" 99" * 12 + b"\n"
+    raw_rp = b"header\n" * 3 + b"".join(rp)
+    raw_tu = b"".join(tu)
+    first, second = folder / "ce.txt", folder / "cm.gz"
+    first.write_bytes(raw_rp)
+    second.write_bytes(gzip.compress(raw_tu.replace(b"\n", b"\r\n")))
+    for path in (first, second):
+        with pytest.raises(ValueError, match="grid"):
+            AtmosphericLoadingGrid(path)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(grids, "_RP03", sha256(raw_rp).hexdigest())
+        patch.setattr(grids, "_VIENNA", sha256(raw_tu).hexdigest())
+        ce, cm = AtmosphericLoadingGrid(first), AtmosphericLoadingGrid(second)
+        assert ce.source_sha256 == grids._RP03
+        assert cm.source_sha256 == grids._VIENNA
+    return ce, cm
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_atmospheric_grid_layout_and_greenwich(air_grids, index):
+    ce, cm = air_grids
+    assert (ce.origin, ce.time_scale) == ("CE", "ut1")
+    assert (cm.origin, cm.time_scale) == ("CM", "utc")
+    grid = air_grids[index]
+    assert grid.coefficients.shape == (181 - index, 360, 3, 4)
+    assert not grid.coefficients.flags.writeable
+    if index == 0:
+        expected = np.array([[1, 2, 3, 4], [9, 10, 11, 12], [5, 6, 7, 8]])
+    else:
+        expected = np.array([[1, 2, 3, 4], [7, 8, 9, 10], [13, 14, 15, 16]])
+
+    # Halfway south and one quarter of the way east across the last cell.
+    x0 = index / 2
+    lat = (89.5 - x0) * u.deg
+    for turn in (-360, 0, 360, 720):
+        sample = AtmosphericLoading(grid, lat, (x0 - 0.75 + turn) * u.deg)
+        assert sample.source_sha256 == grid.source_sha256
+        assert sample.longitude.m_as(u.deg) == x0 + 359.25
+        assert_array_equal(
+            sample.coefficients.m_as(u.mm), expected * (3 * (2 + 5) + 1 + 3) / 8
+        )
+
+    prime = AtmosphericLoading(grid, lat, 360 * u.deg)
+    assert_array_equal(
+        prime.coefficients.m_as(u.mm), expected * (2 if not index else 2.75)
+    )
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_atmospheric_latitude_endpoints(air_grids, sign):
+    for grid, limit, offset in zip(air_grids, [90, 89.5], [0, 0.5], strict=True):
+        for unit in (u.deg, u.milliradian):
+            lat = (sign * limit * u.deg).to(unit)
+            sample = AtmosphericLoading(grid, lat, offset * u.deg)
+            assert_array_equal(
+                sample.coefficients.m_as(u.mm),
+                grid.coefficients[0 if sign > 0 else -1, 0],
+            )
+            outside = np.nextafter(lat.magnitude, sign * np.inf)
+            with pytest.raises(ValueError, match="Latitude"):
+                AtmosphericLoading(grid, outside * unit, offset * u.deg)
+
+
+def test_atmospheric_inputs(air_grids):
+    ce, cm = air_grids
+    lat, lon = 89 * u.deg, 0 * u.deg
+    with pytest.raises(TypeError, match="Grid"):
+        AtmosphericLoading(ce.coefficients, lat, lon)
+    for bad in (np.nan * u.deg, [1] * u.deg, 1 * u.m, 1 * u.dimensionless):
+        with pytest.raises(ValueError):
+            AtmosphericLoading(cm, lat, bad)
+        with pytest.raises(ValueError):
+            AtmosphericLoading(cm, bad, lon)
+
+    native = AtmosphericLoading(ce, lat, lon)
+    sample = AtmosphericLoading(cm, lat, lon)
+    with pytest.raises(ValueError, match="exactly one"):
+        _predict(atmospheric_loading=sample)
+    with pytest.raises(ValueError, match="exactly one"):
+        _predict(atmospheric_cm=None)
+    with pytest.raises(TypeError, match="sample"):
+        _predict(atmospheric_cm=None, atmospheric_loading=ce)
+    for choice in (None, "cm", np.array(["tn36"])):
+        with pytest.raises(ValueError, match="tn36"):
+            _predict(
+                atmospheric_cm=None,
+                atmospheric_loading=native,
+                atmospheric_translation=choice,
+            )
+    with pytest.raises(ValueError, match="Omit"):
+        _predict(atmospheric_translation="tn36")
+    with pytest.raises(ValueError, match="Omit"):
+        _predict(
+            atmospheric_cm=None,
+            atmospheric_loading=sample,
+            atmospheric_translation="tn36",
+        )
+
+
+def test_explicit_ce_translation_on_ut1(air_grids):
+    native = AtmosphericLoading(air_grids[0], 90 * u.deg, 0 * u.deg)
+    result = _predict(
+        atmospheric_cm=None, atmospheric_loading=native, atmospheric_translation="tn36"
+    )
+    assert result.atmospheric_loading is native
+    assert result.atmospheric_translation == "tn36"
+    assert result.atmospheric_time_scale == "ut1"
+
+    # Independently sum the native signal and the signed XYZ translation.
+    # Printed TN 36 Table 7.6 transcribed by harmonic in micrometres.
+    xyz = (
+        np.array(
+            [
+                [211.88, -727.66, -12.176],
+                [-768.61, -235.82, 32.243],
+                [144.72, -326.91, -96.271],
+                [-178.44, -158.78, 16.976],
+            ]
+        )
+        * 1e-6
+    )
+    axes = np.stack((_UP, _EAST, _NORTH))
+    phi = np.pi - 2 * np.pi * 64 / 86400
+    for j, part in enumerate((result.atmospheric_s1, result.atmospheric_s2)):
+        rows = slice(2 * j, 2 * j + 2)
+        phase = (1 + j) * phi
+        wave = np.array([np.cos(phase), np.sin(phase)])
+        local = native.coefficients.m_as(u.m)[:, rows] @ wave
+        assert_allclose(part.m_as(u.m), local @ axes + wave @ xyz[rows], **_METRES)
+
+    direct = _predict(atmospheric_cm=result.atmospheric_cm)
+    assert direct.atmospheric_loading is direct.atmospheric_translation is None
+    assert direct.atmospheric_time_scale == "ut1"
+    assert_array_equal(result.total.magnitude, direct.total.magnitude)
+
+
+def test_vienna_uses_utc_seconds_on_leap_day(air_grids):
+    station = AtmosphericLoading(air_grids[1], 89.5 * u.deg, 0.5 * u.deg)
+    epochs = Epoch.from_iso(
+        ["2016-12-31T06:00:00", "2016-12-31T18:00:00", "2017-01-01"], scale="utc"
+    )
+    a, b, c, _ = station.coefficients.m_as(u.m).T @ np.stack((_UP, _EAST, _NORTH))
+    for times in (epochs, epochs.to_scale("tt")):
+        series = _automatic(times, atmospheric_cm=None, atmospheric_loading=station)
+        assert series.atmospheric_time_scale == "utc"
+        assert series.atmospheric_translation is None
+        assert_array_equal(
+            series.atmospheric_cm.magnitude, station.coefficients.m_as(u.m)
+        )
+        assert_allclose(series.atmospheric_s1.magnitude, [b, -b, a], **_METRES)
+        assert_allclose(series.atmospheric_s2.magnitude, [-c, -c, c], **_METRES)

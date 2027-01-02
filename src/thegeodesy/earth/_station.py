@@ -2,14 +2,18 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
 from thegeodesy import u
+from thegeodesy.celestial._iers import _utc_day_fraction
+from thegeodesy.conventions import _tn36
 from thegeodesy.data import OceanPoleGrid
 from thegeodesy.gravity._normal import _values
 from thegeodesy.referencing import EarthOrientation, Epoch, RotationTime
 
+from ._atmospheric_loading import AtmosphericLoading
 from ._displacement import SolidEarthDisplacement, _site, iers2010_displacement
 from ._ocean import OceanLoadingDisplacement, _ocean_translation, iers2010_ocean_loading
 from ._pole_tide import (
@@ -44,7 +48,15 @@ class StationDisplacement:
         Solid Earth and ocean pole tides, with common observed and
         reference pole coordinates and extrapolation flags.
     atmospheric_cm : pint.Quantity
-        Station coefficients in metres in up, east, north row order.
+        Effective CM coefficients in metres in up, east, north row order.
+        Interpret them with ``atmospheric_time_scale``.
+    atmospheric_loading : AtmosphericLoading or None
+        Original station sample with grid origin, coordinates and digest.
+        None for directly supplied coefficients.
+    atmospheric_translation : {'tn36', None}
+        Table 7.6 if applied to CE coefficients, otherwise None.
+    atmospheric_time_scale : {'ut1', 'utc'}
+        Midnight reference for both atmospheric tides.
     ocean_cmc : pint.Quantity or None
         Crust origin coefficients in metres in ``ocean_loading.waves`` order.
         None if the harmonics already include geocentre motion.
@@ -62,6 +74,15 @@ class StationDisplacement:
     atmospheric_cm: u.Quantity
     ocean_cmc: u.Quantity | None
     ocean_translation: u.Quantity | None
+    atmospheric_loading: AtmosphericLoading | None = None
+    atmospheric_translation: Literal["tn36"] | None = None
+
+    @property
+    def atmospheric_time_scale(self) -> Literal["ut1", "utc"]:
+        """Time scale of the S1 and S2 harmonic arguments."""
+        if self.atmospheric_loading is None:
+            return "ut1"
+        return self.atmospheric_loading.time_scale
 
     @property
     def pole_model(self) -> _PoleModel:
@@ -100,11 +121,26 @@ class StationDisplacement:
         return _sum_metres(self.total, self.solid_earth.station)
 
 
-def _atmospheric_tides(site, rotation, coefficients):
-    """TN 36 Eq. 7.19, using the UT1 fraction from midnight."""
-    # RotationTime splits the date at integral JD (noon).
-    angle = 2 * np.pi * (rotation.jd2 + 0.5)
-    axes = np.stack((site.radial, site.east, site.north))
+def _atmospheric_coefficients(cm, loading, translation):
+    if (cm is None) == (loading is None):
+        raise ValueError("Supply exactly one of atmospheric_cm and atmospheric_loading")
+    if loading is not None and not isinstance(loading, AtmosphericLoading):
+        raise TypeError("Supply an AtmosphericLoading station sample")
+    if loading is not None and loading.origin == "CE":
+        if not isinstance(translation, str) or translation != "tn36":
+            raise ValueError("CE loading requires atmospheric_translation='tn36'")
+    elif translation is not None:
+        raise ValueError("Omit atmospheric_translation for CM loading")
+
+    values = _values(cm if loading is None else loading.coefficients, u.m)
+    if values.shape != (3, 4):
+        raise ValueError("Supply (3, 4) CM atmospheric displacement coefficients")
+    return values
+
+
+def _atmospheric_tides(axes, fraction, coefficients):
+    """Harmonic synthesis from midnight, TN 36 Eq. 7.19."""
+    angle = 2 * np.pi * fraction
 
     def displacement(phase, a, b):
         local = np.cos(phase)[..., None] * a + np.sin(phase)[..., None] * b
@@ -127,7 +163,9 @@ def iers2010_station_displacement(
     lags: u.Quantity,
     waves: Sequence[str],
     ocean_geocentre: bool,
-    atmospheric_cm: u.Quantity,
+    atmospheric_cm: u.Quantity | None = None,
+    atmospheric_loading: AtmosphericLoading | None = None,
+    atmospheric_translation: Literal["tn36"] | None = None,
     ocean_pole_coefficients: OceanPoleGrid | np.ndarray,
     ocean_cmc: u.Quantity | None = None,
     pole_model: _PoleModel = "mean-2010",
@@ -167,12 +205,21 @@ def iers2010_station_displacement(
     ocean_geocentre : bool
         True for ocean harmonics including geocentre motion. False
         requires the matching ``ocean_cmc`` to translate crust-fixed loading.
-    atmospheric_cm : pint.Quantity
+    atmospheric_cm : pint.Quantity, optional
         CM atmospheric displacement coefficients of shape (3, 4) in
         length units. Supply radial up, east and north rows, with columns
         S1 cosine, S1 sine, S2 cosine and S2 sine relative to UT1 midnight.
         For the conventional model use the phase-adjusted Ray and Ponte
         (2003) loading coefficients from section 7.1.3 of [1]_.
+        Supply exactly one of this argument and ``atmospheric_loading``.
+    atmospheric_loading : AtmosphericLoading, optional
+        Grid sample for the same marker. Ray and Ponte uses UT1.
+        TU Wien uses UTC clock seconds from midnight divided by 86400,
+        a separate model [4]_ with S3 excluded.
+    atmospheric_translation : {'tn36'}, optional
+        Required for Ray and Ponte CE. Add the printed XYZ translation
+        of Table 7.6 [1]_ to refer the station to CM. Omit for all CM
+        inputs. See the qualification in the notes below.
     ocean_pole_coefficients : OceanPoleGrid or numpy.ndarray
         CM-corrected Desai grid or three complex station coefficients
         in radial, north, east order. The grid requires absolute
@@ -228,10 +275,17 @@ def iers2010_station_displacement(
        \mathbf d_j = \mathbf A_j \cos(2\pi jT)
                    + \mathbf B_j \sin(2\pi jT).
 
-    Supply coefficients for this station with compatible origins and
-    phases. Their provenance cannot be inferred from the numbers. Apply
-    no further atmospheric geocentre shift or ocean response to pressure.
-    Non-tidal loading, tectonic motion and instrument offsets are separate.
+    For CE loading, project the translation coefficients in Eq. 7.20
+    onto the station axes and add them once, inverting Eq. 7.18.
+    This explicitly selected combination of the Bern archive CE grid
+    and Table 7.6 is a conventional calculation. Its radial amplitudes
+    differ from Fig. 7.1 of [1]_. Equivalence to the original CM grid
+    is unverified. No additional phase shift is applied.
+
+    Check the origin and phase reference of any direct coefficients.
+    Apply no further atmospheric geocentre shift or ocean response to
+    pressure. Non-tidal loading, tectonic motion and instrument offsets
+    are separate.
 
     References
     ----------
@@ -243,6 +297,8 @@ def iers2010_station_displacement(
        https://barre.oso.chalmers.se/loading/cmc.html
     .. [3] IERS Conventions Centre (1 February 2018). Working Chapter 7,
        sections 7.1.4-5. https://iers-conventions.obspm.fr/chapter7.php
+    .. [4] TU Wien, VMF Data Server. Atmospheric Pressure Loading.
+       https://vmf.geo.tuwien.ac.at/products.html
 
     Examples
     --------
@@ -276,9 +332,9 @@ def iers2010_station_displacement(
         raise ValueError("Supply one fixed station XYZ vector")
 
     with np.errstate(over="raise", invalid="raise", under="raise"):
-        air = _values(atmospheric_cm, u.m)
-        if air.shape != (3, 4):
-            raise ValueError("Supply (3, 4) CM atmospheric displacement coefficients")
+        air = _atmospheric_coefficients(
+            atmospheric_cm, atmospheric_loading, atmospheric_translation
+        )
         cmc = None if ocean_cmc is None else _values(ocean_cmc, u.m)
         if cmc is not None and cmc.shape != (11, 3, 2):
             raise ValueError(
@@ -326,7 +382,14 @@ def iers2010_station_displacement(
     )
 
     with np.errstate(over="raise", invalid="raise", under="raise"):
-        s1, s2 = _atmospheric_tides(site, body.rotation, air)
+        axes = np.stack((site.radial, site.east, site.north))
+        if atmospheric_translation is not None:
+            air = air + axes @ _tn36.ATMOSPHERIC_TRANSLATION
+        # RotationTime splits the date at integral JD (noon).
+        fraction = body.rotation.jd2 + 0.5
+        if atmospheric_loading is not None and atmospheric_loading.time_scale == "utc":
+            fraction = _utc_day_fraction(epochs)
+        s1, s2 = _atmospheric_tides(axes, fraction, air)
         translation = None
         if cmc is not None:
             translation = _ocean_translation(epochs, ocean.waves, cmc) * u.m
@@ -339,6 +402,8 @@ def iers2010_station_displacement(
         solid_pole=solid_pole,
         ocean_pole=ocean_pole,
         atmospheric_cm=air * u.m,
+        atmospheric_loading=atmospheric_loading,
+        atmospheric_translation=atmospheric_translation,
         ocean_cmc=None if cmc is None else cmc * u.m,
         ocean_translation=translation,
     )

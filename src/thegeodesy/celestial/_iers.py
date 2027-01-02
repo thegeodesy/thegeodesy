@@ -1,4 +1,4 @@
-"""Greenwich angles for IERS solid Earth tides and ocean loading."""
+"""Greenwich angles for IERS solid Earth tides and tidal loading."""
 
 import erfa
 import numpy as np
@@ -22,8 +22,8 @@ def _doodson(tt, rotation):
     return np.stack((gmst + np.pi - elements[0], *elements), axis=-1)
 
 
-def _loading_arguments(epochs):
-    """Ocean loading angles in radians and interpolation rates in cycles/day."""
+def _utc_day_fraction(epochs):
+    """UTC clock seconds from midnight in units of 86400 seconds."""
     if not isinstance(epochs, Epoch) or not epochs.jd1.size:
         raise ValueError("Supply non-empty Epoch values")
     utc = epochs.to_scale("utc")
@@ -36,9 +36,15 @@ def _loading_arguments(epochs):
     seconds = (utc - midnight).seconds
     if np.any(seconds >= erfa.DAYSEC):
         raise ValueError("UTC leap-second labels are outside the loading model")
+    return seconds / erfa.DAYSEC
+
+
+def _loading_arguments(epochs):
+    """Ocean loading angles in radians and interpolation rates in cycles/day."""
+    fraction = _utc_day_fraction(epochs)
     tt = epochs.to_scale("tt")
     t = ((tt.jd1 - erfa.DJ00) + tt.jd2) / erfa.DJC
-    tau = 2 * np.pi * (seconds / erfa.DAYSEC) - erfa.fad03(t)
+    tau = 2 * np.pi * fraction - erfa.fad03(t)
     angles = np.stack((tau, *_elements(t)), axis=-1)
 
     # Apply the same Delaunay-to-Doodson transformation to the
